@@ -130,6 +130,9 @@ public partial class MainWindow
         if (sessionSwitched && loadedAudioSessionId != session.Id)
             StopAndCloseAudio();
 
+        // A notes save changes the library too. Don't allocate thousands of playback rows for a hidden tab.
+        if (TabAudio.IsChecked != true) return;
+
         AudioAvailablePanel.Visibility = hasAudio ? Visibility.Visible : Visibility.Collapsed;
         AudioEmptyPanel.Visibility = hasAudio ? Visibility.Collapsed : Visibility.Visible;
 

@@ -104,7 +104,7 @@ public static class NotesWorkshop
         NoteTemplate? template = null,
         Glossary? glossary = null,
         string language = "Simplified Chinese",
-        int maxChunkChars = DefaultChunkLimit)
+        int maxChunkChars = DefaultChunkLimit, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(session);
         if (session.Lines.Count == 0)
@@ -113,23 +113,24 @@ public static class NotesWorkshop
         template ??= NoteTemplates.BuiltIn[0];
         var lines = session.Lines;
         var names = SpeakerLabels.Names(session);
-        var glossarySuffix = BuildGlossarySuffix(lines, template.Id, glossary);
+        var glossarySuffix = BuildGlossarySuffix(lines, template.Id, glossary, ct);
 
-        var singlePrompt = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt)
+        var numbers = SpeakerLabels.Numbers(lines);
+        // If the transcript alone is too large, don't allocate a doomed full prompt first.
+        var singlePrompt = lines.Sum(l => (long)l.Src.Length) > maxChunkChars ? null : NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, numbers: numbers, ct: ct)
             + glossarySuffix
             + $"\n\nTask: Write the final meeting notes in {language} and return JSON only.";
 
-        if (singlePrompt.Length <= maxChunkChars)
+        if (singlePrompt != null && singlePrompt.Length <= maxChunkChars)
         {
             return new NotesPromptPackage(
                 session.Id, template.Id, template.Name, language,
                 [new NotesPromptChunk(1, 1, 1, lines.Count, singlePrompt)]);
         }
 
-        var skeleton = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, "")
+        var skeleton = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, "", numbers, ct)
             + ChunkOutputInstruction + glossarySuffix;
         var capacity = Math.Max(4000, maxChunkChars - skeleton.Length - 200);
-        var numbers = SpeakerLabels.Numbers(lines);
 
         var rawChunks = new List<(int StartLine, int EndLine, string Transcript)>();
         var buffer = new StringBuilder();
@@ -137,6 +138,7 @@ public static class NotesWorkshop
 
         for (var i = 0; i < lines.Count; i++)
         {
+            ct.ThrowIfCancellationRequested();
             var line = lines[i];
             var who = FormatSpeaker(line, numbers, names);
             var formatted = $"[L{i + 1} {TranscriptExport.Clock(line.T)} {who}] {line.Src}";
@@ -154,8 +156,9 @@ public static class NotesWorkshop
         var chunks = new List<NotesPromptChunk>(rawChunks.Count);
         for (var i = 0; i < rawChunks.Count; i++)
         {
+            ct.ThrowIfCancellationRequested();
             var (startLine, endLine, transcript) = rawChunks[i];
-            var prompt = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, transcript)
+            var prompt = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, transcript, numbers, ct)
                 + ChunkOutputInstruction
                 + glossarySuffix
                 + $"\n\nTask: This is part {i + 1} of {rawChunks.Count} (lines L{startLine}-L{endLine}). Write partial meeting notes in {language} and return JSON only.";
@@ -170,7 +173,7 @@ public static class NotesWorkshop
         IReadOnlyList<string> partialReplies,
         NoteTemplate? template = null,
         Glossary? glossary = null,
-        string language = "Simplified Chinese")
+        string language = "Simplified Chinese", CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(session);
         if (partialReplies.Count == 0)
@@ -178,7 +181,7 @@ public static class NotesWorkshop
 
         template ??= NoteTemplates.BuiltIn[0];
         var names = SpeakerLabels.Names(session);
-        var glossarySuffix = BuildGlossarySuffix(session.Lines, template.Id, glossary);
+        var glossarySuffix = BuildGlossarySuffix(session.Lines, template.Id, glossary, ct);
         var cleaned = partialReplies.Select(ExtractJsonText).ToList();
         var joined = MergeInstruction + string.Join("\n\n", cleaned);
 
@@ -234,17 +237,20 @@ public static class NotesWorkshop
         string sessionId,
         string rawReply,
         NoteTemplate? template = null,
-        string language = "Simplified Chinese")
+        string language = "Simplified Chinese",
+        CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         var snapshot = store.Snapshot(sessionId);
         if (snapshot == null)
             return new NotesImportResult(false, $"未找到会议记录：{sessionId}");
 
         var result = ParseReply(snapshot, rawReply, template, language);
+        ct.ThrowIfCancellationRequested(); // After this check a valid result commits; don't report cancellation after saving.
         if (!result.Success || result.Notes == null) return result;
 
-        store.SetNotes(sessionId, result.Notes);
-        store.SaveNow(sessionId);
+        if (!store.TryCommitNotes(sessionId, result.Notes, ct))
+            return new NotesImportResult(false, "纪要未能保存，请检查会议记录是否存在、磁盘空间和写入权限。");
         return result;
     }
 
@@ -260,24 +266,40 @@ public static class NotesWorkshop
         Action<string>? onProgress = null,
         CancellationToken ct = default)
     {
+        // Even a synchronous runner must not pull snapshot, glossary, or persistence onto the UI.
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        onProgress?.Invoke("正在准备逐字稿和词库…");
+        NotesImportResult Save(string reply)
+        {
+            onProgress?.Invoke("正在保存纪要…");
+            return ImportReply(store, sessionId, reply, template, language, ct);
+        }
+        async Task<string> Run(string prompt)
+        {
+            ct.ThrowIfCancellationRequested();
+            var reply = await runner.RunAsync(prompt, ct);
+            ct.ThrowIfCancellationRequested(); // A runner can finish normally just after the user cancels.
+            return reply;
+        }
+        ct.ThrowIfCancellationRequested();
         var snapshot = store.Snapshot(sessionId);
         if (snapshot == null)
             return new NotesImportResult(false, $"未找到会议记录：{sessionId}");
 
         template ??= NoteTemplates.BuiltIn[0];
-        var pkg = BuildPackage(snapshot, template, glossary, language, maxChunkChars);
+        var pkg = BuildPackage(snapshot, template, glossary, language, maxChunkChars, ct);
         if (!pkg.IsChunked)
         {
             onProgress?.Invoke("正在调用本地 CLI 整理纪要…");
-            var reply = await runner.RunAsync(pkg.Chunks[0].Prompt, ct);
-            return ImportReply(store, sessionId, reply, template, language);
+            var reply = await Run(pkg.Chunks[0].Prompt);
+            return Save(reply);
         }
 
         var level = new List<string>(pkg.Chunks.Count);
         foreach (var chunk in pkg.Chunks)
         {
             onProgress?.Invoke($"长会议分段整理中（第 {chunk.Index}/{chunk.Total} 段）…");
-            var partReply = await runner.RunAsync(chunk.Prompt, ct);
+            var partReply = await Run(chunk.Prompt);
             var check = ParseReply(snapshot, partReply, template, language);
             if (!check.Success)
                 return new NotesImportResult(false, $"第 {chunk.Index}/{chunk.Total} 段纪要解析失败：{check.Message}");
@@ -292,10 +314,10 @@ public static class NotesWorkshop
             {
                 onProgress?.Invoke($"正在合并分段纪要（第 {round} 轮）…");
                 var group = level.Skip(i).Take(2).ToList();
-                var mergePrompt = BuildMergePrompt(snapshot, group, template, glossary, language);
-                var mergedReply = await runner.RunAsync(mergePrompt, ct);
+                var mergePrompt = BuildMergePrompt(snapshot, group, template, glossary, language, ct);
+                var mergedReply = await Run(mergePrompt);
                 if (level.Count == 2)
-                    return ImportReply(store, sessionId, mergedReply, template, language);
+                    return Save(mergedReply);
                 var check = ParseReply(snapshot, mergedReply, template, language);
                 if (!check.Success)
                     return new NotesImportResult(false, $"分段合并失败：{check.Message}");
@@ -305,7 +327,7 @@ public static class NotesWorkshop
             round++;
         }
 
-        return ImportReply(store, sessionId, level[0], template, language);
+        return Save(level[0]);
     }
 
     public static string ExportToDirectory(
@@ -360,10 +382,10 @@ public static class NotesWorkshop
         return a >= 0 && b > a ? text[a..(b + 1)] : text;
     }
 
-    private static string BuildGlossarySuffix(IReadOnlyList<TranscriptLine> lines, string templateId, Glossary? glossary)
+    private static string BuildGlossarySuffix(IReadOnlyList<TranscriptLine> lines, string templateId, Glossary? glossary, CancellationToken ct)
     {
         if (glossary == null) return "";
-        var mine = glossary.ForNotes(string.Join("\n", lines.Select(l => l.Src)), templateId);
+        var mine = glossary.ForNotes(string.Join("\n", lines.Select(l => l.Src)), templateId, ct);
         return mine.Count == 0
             ? ""
             : "\n\nThe user's glossary — always write these exactly so; a word that sounds like one of them is that word: " + string.Join("; ", mine);

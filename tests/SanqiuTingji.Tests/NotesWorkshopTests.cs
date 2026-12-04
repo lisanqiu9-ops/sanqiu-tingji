@@ -175,6 +175,34 @@ public sealed class NotesWorkshopTests
         }
     }
 
+    private sealed class LateReply(CancellationTokenSource cancel) : INotesRunner
+    {
+        public int Calls;
+        public Task<string> RunAsync(string prompt, CancellationToken ct = default)
+        {
+            Calls++;
+            cancel.Cancel();
+            return Task.FromResult("{\"summary\":\"不应覆盖旧稿\"}");
+        }
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(120)]
+    public async Task CancelledRunnerCannotReplaceTheSavedNotesOrStartAnotherChunk(int count)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "sanqiutingji-cancel-" + Guid.NewGuid().ToString("N"));
+        var store = new SessionStore(dir);
+        var id = store.Begin().Id;
+        store.Mutate(id, s => { s.Lines = SampleSession(count).Lines; s.Notes = new() { Summary = "原有纪要" }; });
+        store.SaveNow(id);
+        using var cancel = new CancellationTokenSource();
+        var runner = new LateReply(cancel);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => NotesWorkshop.GenerateWithRunnerAsync(store, id, runner, maxChunkChars: 7000, ct: cancel.Token));
+        Assert.Equal(1, runner.Calls);
+        Assert.Equal("原有纪要", new SessionStore(dir).Snapshot(id)?.Notes?.Summary);
+    }
+
     [Fact]
     public async Task GenerateWithRunnerAsync_RunsMockRunnerAndSavesNotes()
     {

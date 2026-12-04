@@ -269,7 +269,7 @@ public partial class NotesWindow : Window
     public void OnStopped()
     {
         clock.Stop();
-        var autoNotes = model.Ai.HasKey || model.CliGeneratingId != null || (model.Settings.AutoCliNotesOnEnd && model.CliBridgeReady);
+        var autoNotes = model.Settings.AutoCliNotesOnEnd && (model.ActiveCliReady || model.ActiveCloudReady);
         ApplyPill(PillState.Saved, autoNotes ? "已保存 · 整理纪要中" : "已保存", null);
         StopBtn.Visibility = Visibility.Collapsed;
         StartBtn.Visibility = Visibility.Visible;

@@ -46,6 +46,12 @@ public sealed record ProviderPreset(
         return url;
     }
 
+    // V4 enables thinking by default. For structured notes request the final JSON directly;
+    // do not change legacy model requests or non-DeepSeek compatible endpoints.
+    public JsonObject? RequestExtras(string model, bool structured) =>
+        Id == "deepseek" && structured && model.StartsWith("deepseek-v4-", StringComparison.OrdinalIgnoreCase)
+            ? ThinkingOff() : Extras?.Invoke();
+
     private static JsonObject ThinkingOff() => new() { ["thinking"] = new JsonObject { ["type"] = "disabled" } };
 
     // Addresses checked against each platform (all answer /models, 401 without a key); models taken

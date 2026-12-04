@@ -67,7 +67,7 @@ public static class AIKey
     public static string Masked(string key) => key.Length <= 8 ? "••••" : key[..3] + new string('•', 12) + key[^4..];
 }
 
-public enum AiFailure { NoKey, InvalidKey, RateLimited, Hijacked, Timeout, Http, Network, Parse }
+public enum AiFailure { NoKey, InvalidKey, RateLimited, Hijacked, Timeout, Http, Network, Parse, EmptyReply, Truncated }
 
 public sealed class AiException(AiFailure failure, int code = 0) : Exception($"ai: {failure}{(code > 0 ? $" {code}" : "")}")
 {
@@ -193,7 +193,7 @@ public sealed class AiClient
             ["stream"] = false,
         };
         // Only the parameters this platform knows: others reject what they don't.
-        if (p.Info.Extras?.Invoke() is { } extras)
+        if (p.Info.RequestExtras(p.Model, json) is { } extras)
             foreach (var (k, v) in extras) body[k] = v?.DeepClone();
         if (json) body["response_format"] = new JsonObject { ["type"] = "json_object" };
         return body;
@@ -220,9 +220,16 @@ public sealed class AiClient
             {
                 var root = await Post(p, "chat/completions", body, timeout ?? TimeSpan.FromSeconds(30), priority, ct);
                 var choice = root["choices"]?[0];
-                var text = choice?["message"]?["content"]?.GetValue<string>() ?? throw new AiException(AiFailure.Parse);
+                var message = choice?["message"] as JsonObject ?? throw new AiException(AiFailure.Parse);
                 var finish = choice?["finish_reason"]?.GetValue<string>();
-                var trimmed = StripThinking(text).Trim();
+                var trimmed = StripThinking(message["content"]?.GetValue<string>() ?? "").Trim();
+                if (priority == Priority.Notes && json && (finish == "length" || trimmed.Length == 0))
+                {
+                    var failure = finish == "length" ? AiFailure.Truncated : AiFailure.EmptyReply;
+                    // Metadata only: never log or substitute the model's reasoning for meeting notes.
+                    Log.Debug($"ai: {p.Preset} notes {failure}, contentChars={trimmed.Length}, reasoningPresent={message["reasoning_content"] != null}");
+                    throw new AiException(failure);
+                }
                 if (p.Info.ChecksHijack && (finish == null || HijackPrefixes.Any(trimmed.StartsWith)))
                 {
                     Log.Debug($"ai: {priority} search-style reply dropped");

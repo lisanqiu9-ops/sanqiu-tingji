@@ -19,6 +19,8 @@ public sealed class MeetingNotes
     /// The template's parts in its order (decisions and to-dos included), as written.
     public List<NoteSection>? Sections { get; set; }
     public string? TemplateId { get; set; }
+    /// Source line numbers are one-based, scoped to the transcript used for this generation.
+    public List<NoteExcerpt>? SourceExcerpts { get; set; }
     public int Covered { get; set; }
     public DateTime? UpdatedAt { get; set; }
     public bool Final { get; set; }
@@ -33,6 +35,8 @@ public sealed class MeetingNotes
         new() { Key = "todos", Title = "待办事项", Style = "todo", Items = Todos },
     ];
 }
+
+public sealed record NoteExcerpt(int Line, string Text);
 
 public sealed class NoteSection
 {
@@ -108,14 +112,16 @@ public static class NotesPrompt
         localStart.AddSeconds(seconds).ToString("HH:mm", CultureInfo.InvariantCulture);
 
     public static string Build(MeetingNotes notes, IReadOnlyList<TranscriptLine> lines, int from, string language, bool final,
-        IReadOnlyDictionary<int, string>? names = null, NoteTemplate? template = null, DateTime? meetingStart = null, string? transcript = null)
+        IReadOnlyDictionary<int, string>? names = null, NoteTemplate? template = null, DateTime? meetingStart = null, string? transcript = null,
+        IReadOnlyDictionary<string, int>? numbers = null, CancellationToken ct = default)
     {
         template ??= NoteTemplates.BuiltIn[0];
         var start = (meetingStart ?? DateTime.Now).ToLocalTime();
-        var numbers = SpeakerLabels.Numbers(lines);
+        numbers ??= SpeakerLabels.Numbers(lines);
         names ??= new Dictionary<int, string>();
         string Line(int i)
         {
+            ct.ThrowIfCancellationRequested();
             var l = lines[i];
             // A named voice goes as its name: notes then say "George" rather than 发言人2.
             var who = l.Speaker == "me" ? "你"
@@ -175,7 +181,7 @@ public static class NotesPrompt
         p.Append("\n\nReturn the full notes as one JSON object with exactly these keys:\n");
         p.Append("{\"title\": \"the meeting's name: what it is about, a few words\",\n");
         var summaryRange = final
-            ? (template.Topics ? "3-5 concrete sentences on context, discussion, and outcomes" : "4-6 concrete sentences on context, facts, and outcomes")
+            ? "only the distinct facts the speakers actually stated; one sentence suffices when the material repeats"
             : (template.Topics ? "2-3 sentences on the whole meeting so far" : "3-5 sentences on the whole meeting so far");
         p.Append($" \"summary\": \"{summaryRange}\",\n");
         if (template.Topics)
@@ -201,21 +207,21 @@ public static class NotesPrompt
         if (template.Focus.Length > 0) p.Append($"- Focus: {template.Focus}\n");
         p.Append("- title: a name for the whole meeting, like a calendar entry (at most 12 Chinese characters or 6 words; no date, no quotes, not \"会议\" alone). Keep the current title unless the meeting's subject has clearly changed.\n");
         p.Append(final
-            ? $"- summary: {(template.Topics ? "3-5" : "4-6")} specific sentences with context, core facts, and conclusions; no vague filler.\n"
+            ? "- summary: state supported facts once. Missing context, reasons or outcomes stay missing. Repetition is not agreement or new work.\n"
             : $"- summary: at most {(template.Topics ? 3 : 5)} short sentences.\n");
         if (template.Topics)
         {
             p.Append($"- Topics in time order, at most 8 in total. A topic is a stretch of the meeting, usually 3-10 minutes, not a single remark: start a new one only when the subject clearly changes and the current topic started at least 2 minutes before the newest line{(final ? "" : "; add at most one new topic per update")}. Otherwise add to the current one, and merge small neighbouring topics. Keep earlier topics as they are unless new lines correct them. The last topic is the one being discussed now.\n");
             p.Append(final
-                ? "- 3-6 substantive points per topic with concrete facts, figures, options, and reasons. Merge rather than repeat.\n"
+                ? "- Up to 6 points per topic; do not add facts to meet a minimum. Merge repeated points. A proposal, an open question and a decision are not interchangeable.\n"
                 : "- At most 4 points per topic, each one short phrase. Merge rather than repeat.\n");
             if (template.Fishbone) p.Append("- Add a fishbone only to a topic that discusses causes, reasons or factors (3-5 branches); otherwise null.\n");
         }
         foreach (var s in template.Sections)
             p.Append($"- {s.Key} ({s.Title}): {s.Instruction}. At most {(final ? 12 : 8)} items, each one clear {(final ? "specific" : "short")} line; [] when nothing relevant was said.\n");
         if (template.Sections.Any(s => s.Owner))
-            p.Append("- owner: only someone the transcript names or clearly implies; never guess.\n");
-        p.Append($"- Dates and times: whenever an item mentions when (a deadline, a milestone, the next meeting, \"tomorrow\", \"周三前\", \"下周一\", \"月底\"), write it as a real date resolved against the meeting date {start:yyyy年M月d日}（{Weekdays[(int)start.DayOfWeek]}）, e.g. \"11月6日（周三）\"; keep a clock time if one was said (\"11月6日 15:00\"). Never leave a relative word alone, and never invent a date that was not said.\n");
+            p.Append("- owner: require an explicit assignment in the source, not a speaker label or a request to confirm who is responsible; otherwise null.\n");
+        p.Append($"- Dates: resolve a uniquely specified day relative to {start:yyyy年M月d日} (e.g. tomorrow). Preserve the original precision: 'next week' remains 'next week', not a particular day, time, or deadline. Do not turn a planned submission into a commitment to finish all prior work.\n");
         p.Append("- Every topic, point, branch and item needs evidence: the ids of the lines that say it. Never state anything the transcript does not say.\n");
         if (template.Terms)
             p.Append("- terms: at most 10 in total, replacing less useful ones rather than adding: first names the transcript misspells (heard), then the people, places and jargon a reader would not know. Leave out what everyone knows unless it was misheard. name is the correct spelling in the transcript's language; heard lists only the wrong forms the transcript used; note is a few words.\n");
@@ -411,8 +417,7 @@ public sealed class NotesEngine
     private readonly SessionStore store;
     private string? sessionId;
     private Timer? timer;
-    private int inFlight;
-    private string? pendingFinal;
+    private readonly SemaphoreSlim updateGate = new(1, 1);
     private DateTime lastAttempt = DateTime.MinValue;
     /// Live updates failed in a row (reset by one that works).
     private int failures;
@@ -469,7 +474,7 @@ public sealed class NotesEngine
         if (Status is State.NoKey or State.InvalidKey && ai.Usable) Status = State.Idle;
         if (Status == State.Idle && !ai.HasKey) { Status = State.NoKey; Changed?.Invoke(); }
         var id = sessionId;
-        if (id == null || Volatile.Read(ref inFlight) == 1 || !Live()) return;
+        if (id == null || updateGate.CurrentCount == 0 || !Live()) return;
         var s = store.Get(id);
         if (s == null || s.Lines.Count <= Notes.Covered) return;
         // First notes as soon as there is something to say, then every 45 s. After failures (a slow
@@ -482,26 +487,32 @@ public sealed class NotesEngine
         if (due) _ = Update(id, final: false);
     }
 
-    public async Task Update(string id, bool final)
+    public Task Update(string id, bool final) => Update(id, final, CancellationToken.None);
+
+    /// Each final pass awaits its own result; abandoning a queued manual pass never cancels another pass.
+    public async Task<NotesImportResult> Update(string id, bool final, CancellationToken ct,
+        NoteTemplate? selectedTemplate = null, Action<string>? onProgress = null)
     {
-        if (Interlocked.CompareExchange(ref inFlight, 1, 0) == 1)
-        {
-            // Never drop the end-of-meeting pass: queue it.
-            if (final) { pendingFinal = id; GeneratingId = id; }
-            return;
-        }
+        if (final) await updateGate.WaitAsync(ct).ConfigureAwait(false);
+        else if (!await updateGate.WaitAsync(0, ct).ConfigureAwait(false))
+            return new(false, "另一次纪要整理正在进行。");
+
         try
         {
-            var session = store.Get(id);
-            if (session == null || session.Lines.Count == 0) return;
-            if (!ai.HasKey) { Status = State.NoKey; return; }
+            // A free semaphore completes inline; never build a long prompt on the caller's dispatcher.
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            onProgress?.Invoke("正在准备逐字稿和词库…");
+            ct.ThrowIfCancellationRequested();
+            var session = store.Snapshot(id);
+            if (session == null || session.Lines.Count == 0) return new(false, "该会议暂无逐字稿。");
+            if (!ai.HasKey) { Status = State.NoKey; return new(false, "尚未配置云端 API Key。"); }
             lastAttempt = DateTime.Now;
             Status = State.Updating;
             if (final) GeneratingId = id;
             Changed?.Invoke();
 
-            var lines = store.LinesOf(id);
-            var template = Template(session);
+            var lines = session.Lines;
+            var template = selectedTemplate ?? Template(session);
             var based = final ? new MeetingNotes() : (id == ShownId ? Notes : session.Notes ?? new MeetingNotes());
             // Notes written with another template start over: their parts don't fit this one.
             if (!based.IsEmpty && (based.TemplateId ?? NoteTemplates.DefaultId) != template.Id) based = new MeetingNotes();
@@ -513,51 +524,70 @@ public sealed class NotesEngine
             var estimate = lines.Skip(Math.Max(0, from - 2)).Sum(l => (long)l.Src.Length + 100)
                 + (final ? 0 : JsonSerializer.Serialize(based, Json.Options).Length);
             // The user's glossary: the words this meeting mentions, written their way.
-            var mine = Terms?.ForNotes(string.Join("\n", lines.Select(l => l.Src)), template.Id) ?? [];
+            var mine = Terms?.ForNotes(string.Join("\n", lines.Select(l => l.Src)), template.Id, ct) ?? [];
             var glossary = mine.Count == 0 ? ""
                 : "\n\nThe user's glossary — always write these exactly so; a word that sounds like one of them is that word: " + string.Join("; ", mine);
             var prompt = estimate <= NotesBatch.MaxPromptChars
-                ? NotesPrompt.Build(based, lines, from, lang, final, names, template, session.StartedAt) + glossary : null;
+                ? NotesPrompt.Build(based, lines, from, lang, final, names, template, session.StartedAt, ct: ct) + glossary : null;
             MeetingNotes? next = null;
             if (prompt == null || prompt.Length > NotesBatch.MaxPromptChars)
             {
+                onProgress?.Invoke("正在分段整理长会议…");
                 next = await NotesBatch.Generate(lines, lang, names, template, session.StartedAt,
-                    // Room for the whole reply: 4500 characters of Chinese JSON run past 2000 tokens, and a
-                    // reply cut off there is no JSON at all (every part failed, issue #4).
-                    p => ai.Chat(p + glossary, $"Update the notes. Write them in {lang}. Keep the entire JSON under 4500 characters.",
-                        AiClient.Priority.Notes, json: true, maxTokens: 6000, timeout: TimeSpan.FromSeconds(90)),
-                    finalChat: p => ai.Chat(p + glossary, $"Update the notes. Write them in {lang}.",
-                        AiClient.Priority.Notes, json: true, maxTokens: 6000, timeout: TimeSpan.FromSeconds(90)));
+                    p => ai.Chat(p, "Select source evidence as instructed. Return JSON only.",
+                        AiClient.Priority.Notes, json: true, maxTokens: 6000, timeout: TimeSpan.FromSeconds(90), ct: ct),
+                    finalChat: p => ai.Chat(p, "Select the final source evidence as instructed. Return JSON only.",
+                        AiClient.Priority.Notes, json: true, maxTokens: 6000, timeout: TimeSpan.FromSeconds(90), ct: ct), ct: ct, glossary: glossary);
             }
             else
             {
+                onProgress?.Invoke("正在等待云端 API 返回纪要…");
                 for (var attempt = 1; attempt <= (final ? 2 : 1); attempt++)
                 {
+                    ct.ThrowIfCancellationRequested();
                     var raw = await ai.Chat(prompt, $"Update the notes. Write them in {lang}.", AiClient.Priority.Notes,
-                        json: true, maxTokens: 6000, timeout: TimeSpan.FromSeconds(90));
+                        json: true, maxTokens: 6000, timeout: TimeSpan.FromSeconds(90), ct: ct);
                     var parsed = NotesPrompt.Parse(raw, lines.Select(l => l.T).ToList(), lines.FirstOrDefault()?.T ?? 0, template);
-                    if (parsed == null) break;
+                    if (parsed == null) throw new AiException(AiFailure.Parse);
                     if (NotesPrompt.Written(parsed, lang)) { next = parsed; break; }
                     Log.Debug($"notes: reply not in {lang} (attempt {attempt}), dropped");
                 }
             }
+            ct.ThrowIfCancellationRequested();
             if (next == null)
             {
                 Log.Debug("notes: no usable reply, kept the previous notes");
                 Status = State.Failed;
                 if (!final) failures++;
-                return;
+                return new(false, "云端纪要的语言与目标语言不符，已保留原纪要。");
             }
             if (!final) failures = 0;
-            NotesPrompt.CarryTimes(based, next);
-            if (next.Title == null) next.Title = (id == ShownId ? Notes : session.Notes)?.Title;
+            if (next.SourceExcerpts == null)
+            {
+                NotesPrompt.CarryTimes(based, next);
+                if (next.Title == null) next.Title = (id == ShownId ? Notes : session.Notes)?.Title;
+            }
             next.Covered = lines.Count;
             next.UpdatedAt = DateTime.UtcNow;
             next.Final = final;
+            // Check inside the store lock, immediately before committing. Once committed,
+            // a later cancel must not turn this successful pass into a reported cancellation.
+            onProgress?.Invoke("正在保存纪要…");
+            if (final && !store.TryCommitNotes(id, next, ct))
+            {
+                Status = State.Failed;
+                return new(false, "纪要未能保存，请检查会议记录是否存在、磁盘空间和写入权限。");
+            }
+            if (!final) store.SetNotes(id, next);
             if (id == ShownId) Notes = next;
-            store.SetNotes(id, next);
             Status = State.Idle;
             Log.Debug($"notes: {(final ? "final" : "live")} update {lines.Count - from} new lines → {next.Topics.Count} topics in {(int)(DateTime.Now - started).TotalSeconds} s");
+            return new(true, "已通过云端 API 生成纪要", next, next.Topics.Count, next.Conclusions.Count, next.Todos.Count, next.Terms.Count);
+        }
+        catch (Exception e) when (ct.IsCancellationRequested && e is OperationCanceledException or AiException)
+        {
+            Status = State.Idle;
+            throw new OperationCanceledException(ct);
         }
         catch (AiException e)
         {
@@ -570,23 +600,31 @@ public sealed class NotesEngine
             };
             if (!final) failures++;
             Log.Debug($"notes: update failed {e.Failure}" + (final ? "" : $" ({failures} in a row)"));
+            return new(false, e.Failure switch
+            {
+                AiFailure.InvalidKey => "云端 API Key 无效或无权限。",
+                AiFailure.NoKey => "尚未配置云端 API Key。",
+                AiFailure.RateLimited => "云端 API 触发限流，请稍后再试。",
+                AiFailure.EmptyReply => "云端模型未返回纪要正文，请检查模型设置或更换模型后再试。",
+                AiFailure.Truncated => "云端模型的纪要回复已被截断，请选择输出上限更高的模型后再试。",
+                AiFailure.Parse => "云端纪要格式或内容不符合要求，未能整理为有效纪要。",
+                AiFailure.Timeout => "云端 API 请求超时，请稍后再试。",
+                AiFailure.Network => "未能连接云端 API，请检查网络和服务地址。",
+                _ => "云端 API 生成失败，请检查服务配置。",
+            });
         }
         catch (Exception e)
         {
             Status = State.Failed;
             if (!final) failures++;
             Log.Debug($"notes: update failed {e.GetType().Name}");
+            return new(false, "云端 API 生成失败。");
         }
         finally
         {
             if (final && GeneratingId == id) GeneratingId = null;
-            Volatile.Write(ref inFlight, 0);
+            updateGate.Release();
             Changed?.Invoke();
-            if (pendingFinal is { } nextId)
-            {
-                pendingFinal = null;
-                _ = Update(nextId, final: true);
-            }
         }
     }
 }

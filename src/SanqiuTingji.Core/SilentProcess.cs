@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
@@ -49,11 +48,13 @@ internal static class SilentProcess
         string? stdinText,
         IReadOnlyDictionary<string, string>? extraEnv,
         TimeSpan timeout,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool useHiddenDesktop = true)
     {
-        var desktop = EnsureHiddenDesktop();
-        if (desktop == null)
-            return await RunFallbackAsync(fileName, arguments, stdinText, extraEnv, timeout, ct);
+        ct.ThrowIfCancellationRequested();
+        // A null desktop is the no-window fallback. It needs the same job ownership:
+        // Process.Kill(entireProcessTree: true) cannot find children after their parent exits.
+        var desktop = useHiddenDesktop ? EnsureHiddenDesktop() : null;
 
         SafeFileHandle? stdinRead = null, stdinWrite = null;
         SafeFileHandle? stdoutRead = null, stdoutWrite = null;
@@ -71,9 +72,10 @@ internal static class SilentProcess
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "创建管道失败");
 
             // Parent ends must NOT be inherited, otherwise EOF is never observed.
-            SetHandleInformation(stdinWrite, HandleFlagInherit, 0);
-            SetHandleInformation(stdoutRead, HandleFlagInherit, 0);
-            SetHandleInformation(stderrRead, HandleFlagInherit, 0);
+            if (!SetHandleInformation(stdinWrite, HandleFlagInherit, 0) ||
+                !SetHandleInformation(stdoutRead, HandleFlagInherit, 0) ||
+                !SetHandleInformation(stderrRead, HandleFlagInherit, 0))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
 
             var commandLine = BuildCommandLine(fileName, arguments);
             var envChars = BuildEnvironmentBlock(extraEnv);
@@ -81,7 +83,7 @@ internal static class SilentProcess
 
             var si = new STARTUPINFOW
             {
-                cb = Marshal.SizeOf<STARTUPINFOW>(),
+                cb = Marshal.SizeOf<STARTUPINFOEXW>(),
                 lpDesktop = desktop,
                 dwFlags = StartfUseStdHandles | StartfUseShowWindow,
                 wShowWindow = SwHide,
@@ -90,40 +92,33 @@ internal static class SilentProcess
                 hStdError = stderrWrite.DangerousGetHandle(),
             };
 
-            var flags = CreateNoWindow | CreateUnicodeEnvironment;
-            bool ok;
+            const uint createSuspended = 0x00000004;
+            var flags = CreateNoWindow | CreateUnicodeEnvironment | createSuspended;
             PROCESS_INFORMATION pi;
             try
             {
-                ok = CreateProcessW(
-                    null,
-                    new StringBuilder(commandLine),
-                    IntPtr.Zero,
-                    IntPtr.Zero,
-                    true,
-                    flags,
-                    envPin.AddrOfPinnedObject(),
-                    null,
-                    ref si,
-                    out pi);
+                pi = StartWithPipeHandles(commandLine, flags, envPin.AddrOfPinnedObject(), si);
             }
             finally
             {
                 envPin.Free();
             }
 
-            if (!ok)
-            {
-                var err = Marshal.GetLastWin32Error();
-                throw new Win32Exception(err, $"无法在静默桌面启动进程：{fileName} (Win32={err})");
-            }
-
             procHandle = pi.hProcess;
             threadHandle = pi.hThread;
 
-            // Attach a kill-on-close Job Object so cancellation or timeout cleans up the whole tree.
-            job = CreateKillOnCloseJob();
-            if (job != IntPtr.Zero) AssignProcessToJobObject(job, procHandle);
+            // A fast wrapper must not spawn a child before it belongs to our job.
+            try
+            {
+                job = CreateKillOnCloseJob();
+                if (!AssignProcessToJobObject(job, procHandle) || ResumeThread(threadHandle) == uint.MaxValue)
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            catch
+            {
+                TerminateProcess(procHandle, 1);
+                throw;
+            }
 
             // Close child ends in parent immediately.
             stdinRead.Dispose(); stdinRead = null;
@@ -133,6 +128,9 @@ internal static class SilentProcess
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
             linked.CancelAfter(timeout);
 
+            // Kill at the cancellation signal, not only inside WaitForExit: either end of a
+            // synchronous anonymous pipe may be blocked, even after the root has exited.
+            using var cancelJob = linked.Token.Register(() => TerminateJobObject(job, 1));
             var utf8 = new UTF8Encoding(false);
             using var outStream = new FileStream(stdoutRead, FileAccess.Read, 4096, isAsync: false);
             using var errStream = new FileStream(stderrRead, FileAccess.Read, 4096, isAsync: false);
@@ -142,15 +140,15 @@ internal static class SilentProcess
             var stdoutTask = Task.Run(() => outReader.ReadToEnd());
             var stderrTask = Task.Run(() => errReader.ReadToEnd());
 
-            using (var inStream = new FileStream(stdinWrite, FileAccess.Write, 4096, isAsync: false))
+            using (var inStream = new FileStream(stdinWrite, FileAccess.Write, 1, isAsync: false))
             {
                 if (!string.IsNullOrEmpty(stdinText))
                 {
                     try
                     {
                         var bytes = utf8.GetBytes(stdinText);
-                        await inStream.WriteAsync(bytes, linked.Token);
-                        await inStream.FlushAsync(linked.Token);
+                        await inStream.WriteAsync(bytes).ConfigureAwait(false);
+                        await inStream.FlushAsync().ConfigureAwait(false);
                     }
                     catch (IOException)
                     {
@@ -161,25 +159,13 @@ internal static class SilentProcess
             }
             stdinWrite = null;
 
-            try
-            {
-                await WaitForHandleAsync(procHandle, linked.Token);
-            }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            {
-                KillTree(job, procHandle);
+            await Task.WhenAll(stdoutTask, stderrTask, WaitForHandleAsync(procHandle)).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (linked.IsCancellationRequested)
                 throw new TimeoutException($"本地 CLI 响应超时（>{(int)timeout.TotalSeconds}s）。");
-            }
-            catch (OperationCanceledException)
-            {
-                KillTree(job, procHandle);
-                throw;
-            }
 
             GetExitCodeProcess(procHandle, out var exitCode);
-            var stdout = (await stdoutTask).Trim();
-            var stderr = (await stderrTask).Trim();
-            return new RunResult((int)exitCode, stdout, stderr);
+            return new RunResult((int)exitCode, stdoutTask.Result.Trim(), stderrTask.Result.Trim());
         }
         finally
         {
@@ -195,12 +181,43 @@ internal static class SilentProcess
         }
     }
 
+    // Without an explicit handle list, a concurrent launch can inherit another call's pipe:
+    // killing the intended job then cannot unblock that pipe until the unrelated CLI finishes.
+    private static PROCESS_INFORMATION StartWithPipeHandles(string commandLine, uint flags, IntPtr env, STARTUPINFOW si)
+    {
+        nuint size = 0;
+        InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+        var list = Marshal.AllocHGlobal((nint)size);
+        try
+        {
+            if (!InitializeProcThreadAttributeList(list, 1, 0, ref size))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            try
+            {
+                var handles = GCHandle.Alloc(new[] { si.hStdInput, si.hStdOutput, si.hStdError }, GCHandleType.Pinned);
+                try
+                {
+                    const int handleList = 0x00020002, extendedStartupInfo = 0x00080000;
+                    if (!UpdateProcThreadAttribute(list, 0, handleList, handles.AddrOfPinnedObject(), (nuint)(3 * IntPtr.Size), 0, 0))
+                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                    var ex = new STARTUPINFOEXW { StartupInfo = si, AttributeList = list };
+                    if (!CreateProcessW(null, new StringBuilder(commandLine), 0, 0, true, flags | extendedStartupInfo,
+                        env, null, ref ex, out var pi)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    return pi;
+                }
+                finally { handles.Free(); }
+            }
+            finally { DeleteProcThreadAttributeList(list); }
+        }
+        finally { Marshal.FreeHGlobal(list); }
+    }
+
     private sealed class HandleWaiter : WaitHandle
     {
         public HandleWaiter(IntPtr rawHandle) => SafeWaitHandle = new SafeWaitHandle(rawHandle, ownsHandle: false);
     }
 
-    private static async Task WaitForHandleAsync(IntPtr handle, CancellationToken ct)
+    private static async Task WaitForHandleAsync(IntPtr handle)
     {
         using var waiter = new HandleWaiter(handle);
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -213,94 +230,12 @@ internal static class SilentProcess
                 tcs,
                 Timeout.Infinite,
                 executeOnlyOnce: true);
-            using var cancelReg = ct.Register(static state => ((TaskCompletionSource)state!).TrySetCanceled(), tcs);
             await tcs.Task.ConfigureAwait(false);
         }
         finally
         {
             reg?.Unregister(null);
         }
-    }
-
-    private static void KillTree(IntPtr job, IntPtr procHandle)
-    {
-        try
-        {
-            if (job != IntPtr.Zero) TerminateJobObject(job, 1);
-            else if (procHandle != IntPtr.Zero) TerminateProcess(procHandle, 1);
-        }
-        catch { }
-    }
-
-    private static async Task<RunResult> RunFallbackAsync(
-        string fileName,
-        IReadOnlyList<string> arguments,
-        string? stdinText,
-        IReadOnlyDictionary<string, string>? extraEnv,
-        TimeSpan timeout,
-        CancellationToken ct)
-    {
-        var psi = new ProcessStartInfo
-        {
-            FileName = fileName,
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-            WindowStyle = ProcessWindowStyle.Hidden,
-            StandardInputEncoding = new UTF8Encoding(false),
-            StandardOutputEncoding = new UTF8Encoding(false),
-            StandardErrorEncoding = new UTF8Encoding(false),
-        };
-        if (extraEnv != null)
-            foreach (var (k, v) in extraEnv) psi.Environment[k] = v;
-        if (IsCmdExe(fileName) && TryBuildCmdCommandLine(fileName, arguments, out var cmdLine))
-        {
-            var exePrefix = QuoteArg(fileName);
-            psi.Arguments = cmdLine.Length > exePrefix.Length ? cmdLine[exePrefix.Length..].TrimStart() : "";
-        }
-        else
-        {
-            foreach (var a in arguments) psi.ArgumentList.Add(a);
-        }
-
-        using var process = Process.Start(psi) ?? throw new InvalidOperationException($"无法启动本地 CLI：{fileName}");
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        linked.CancelAfter(timeout);
-
-        var stdoutTask = process.StandardOutput.ReadToEndAsync(linked.Token);
-        var stderrTask = process.StandardError.ReadToEndAsync(linked.Token);
-        if (!string.IsNullOrEmpty(stdinText))
-        {
-            try
-            {
-                await process.StandardInput.WriteAsync(stdinText.AsMemory(), linked.Token);
-                await process.StandardInput.FlushAsync(linked.Token);
-            }
-            catch (IOException)
-            {
-                // Child exited before consuming stdin; preserve its real exit code and stderr.
-            }
-        }
-        try { process.StandardInput.Close(); } catch (IOException) { }
-
-        try
-        {
-            await process.WaitForExitAsync(linked.Token);
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
-            throw new TimeoutException($"本地 CLI 响应超时（>{(int)timeout.TotalSeconds}s）。");
-        }
-        catch (OperationCanceledException)
-        {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
-            throw;
-        }
-
-        return new RunResult(process.ExitCode, (await stdoutTask).Trim(), (await stderrTask).Trim());
     }
 
     internal static string BuildCommandLine(string fileName, IReadOnlyList<string> arguments)
@@ -411,7 +346,7 @@ internal static class SilentProcess
     private static IntPtr CreateKillOnCloseJob()
     {
         var job = CreateJobObjectW(IntPtr.Zero, null);
-        if (job == IntPtr.Zero) return IntPtr.Zero;
+        if (job == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
         {
             BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION { LimitFlags = JobObjectLimitKillOnJobClose },
@@ -421,7 +356,13 @@ internal static class SilentProcess
         try
         {
             Marshal.StructureToPtr(info, ptr, false);
-            SetInformationJobObject(job, JobObjectExtendedLimitInformation, ptr, (uint)size);
+            if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, ptr, (uint)size))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        catch
+        {
+            CloseHandle(job);
+            throw;
         }
         finally
         {
@@ -453,6 +394,13 @@ internal static class SilentProcess
         public IntPtr hStdInput;
         public IntPtr hStdOutput;
         public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct STARTUPINFOEXW
+    {
+        public STARTUPINFOW StartupInfo;
+        public IntPtr AttributeList;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -518,8 +466,20 @@ internal static class SilentProcess
         uint dwCreationFlags,
         IntPtr lpEnvironment,
         string? lpCurrentDirectory,
-        ref STARTUPINFOW lpStartupInfo,
+        ref STARTUPINFOEXW lpStartupInfo,
         out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref nuint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool UpdateProcThreadAttribute(IntPtr list, int flags, nuint attribute, IntPtr value, nuint size, IntPtr previous, IntPtr returnSize);
+
+    [DllImport("kernel32.dll")]
+    private static extern void DeleteProcThreadAttributeList(IntPtr list);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint ResumeThread(IntPtr thread);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

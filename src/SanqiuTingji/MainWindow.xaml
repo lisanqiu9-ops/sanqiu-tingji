@@ -483,14 +483,14 @@
                                         </Border.Effect>
                                         <StackPanel>
                                             <DockPanel>
-                                                <Button x:Name="CliCancelBtn" DockPanel.Dock="Right" Content="取消"
+                                                <Button x:Name="CliCancelBtn" DockPanel.Dock="Right" Content="{local:Loc Key='取消'}"
                                                         Style="{StaticResource GhostBtn}" Padding="10,3" Foreground="{StaticResource Muted}" Click="CliCancel_Click"/>
                                                 <TextBlock x:Name="CliElapsedText" DockPanel.Dock="Right" Text="00:00"
                                                            Foreground="{StaticResource Muted}" FontSize="12" FontFamily="Consolas, Microsoft YaHei UI"
                                                            VerticalAlignment="Center" Margin="0,0,10,0"/>
                                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                     <Ellipse x:Name="CliPulseDot" Width="8" Height="8" Fill="{StaticResource Primary}" VerticalAlignment="Center" Margin="0,0,9,0"/>
-                                                    <TextBlock x:Name="CliStatusText" Text="正在通过本地 CLI 静默整理纪要…"
+                                                    <TextBlock x:Name="CliStatusText" Text="{local:Loc Key='正在整理纪要…'}"
                                                                Foreground="#0E2D5C" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
                                                 </StackPanel>
                                             </DockPanel>
@@ -511,14 +511,12 @@
                                         </StackPanel>
                                     </Border>
 
-                                    <!-- Transient Success Banner -->
                                     <Border x:Name="CliDoneBanner" DockPanel.Dock="Top" Visibility="Collapsed"
-                                            Background="#DDF0FBF3" BorderBrush="#6628CD41" BorderThickness="1" CornerRadius="14"
+                                            Background="{StaticResource GlassPillTrack}" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" CornerRadius="14"
                                             Margin="0,0,6,14" Padding="15,10">
-                                        <StackPanel Orientation="Horizontal">
-                                            <Ellipse Width="7" Height="7" Fill="{StaticResource OnAir}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                            <TextBlock x:Name="CliDoneText" Foreground="#176B2C" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                                        </StackPanel>
+                                        <TextBlock x:Name="CliDoneText" FontSize="12.5" FontWeight="SemiBold" TextWrapping="Wrap"
+                                                   MaxHeight="70" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
+                                                   AutomationProperties.LiveSetting="Polite"/>
                                     </Border>
 
                                     <ScrollViewer x:Name="NotesScroll" VerticalScrollBarVisibility="Auto">

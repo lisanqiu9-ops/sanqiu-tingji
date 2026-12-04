@@ -42,7 +42,8 @@ public class TemplateTests
             Assert.Equal(t.Topics, p.Contains("\"topics\""));
             Assert.Equal(t.Fishbone && t.Topics, p.Contains("\"fishbone\""));
             if (t.Sections.Any(s => s.Due)) Assert.Contains("\"due\"", p);
-            Assert.Contains("never leave a relative word alone", p, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("resolve a uniquely specified day relative to 2026年11月4日", p, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("'next week' remains 'next week'", p);
             if (t.Focus.Length > 0) Assert.Contains("- Focus: " + t.Focus, p);
             Assert.DoesNotContain("__", p);
         }

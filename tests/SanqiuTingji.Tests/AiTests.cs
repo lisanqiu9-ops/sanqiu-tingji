@@ -162,6 +162,20 @@ public sealed class AiTests : IDisposable
             Assert.Equal(other == param, body.ContainsKey(other));
     }
 
+    [Theory]
+    [InlineData("stop", AiFailure.EmptyReply)]
+    [InlineData("length", AiFailure.Truncated)]
+    public async Task V4NotesDisableThinkingAndNeverUseReasoningAsNotes(string finish, AiFailure failure)
+    {
+        reply = _ => (200, new JsonObject { ["choices"] = new JsonArray(new JsonObject {
+            ["message"] = new JsonObject { ["content"] = "", ["reasoning_content"] = "not minutes" }, ["finish_reason"] = finish
+        }) }.ToJsonString());
+        var c = Client("deepseek", "deepseek-v4-pro");
+        var err = await Assert.ThrowsAsync<AiException>(() => c.Chat("sample", "Return JSON", AiClient.Priority.Notes, json: true));
+        Assert.Equal(failure, err.Failure);
+        Assert.Equal("disabled", seen.Single().Body!["thinking"]!["type"]!.GetValue<string>());
+    }
+
     [Fact]
     public async Task CheckReportsAWrongKeyAndAWrongModel()
     {

@@ -80,7 +80,7 @@ public sealed class Session
         get
         {
             if (Renamed ?? !Title.StartsWith("会议 ")) return Title;
-            var name = Notes?.Title;
+            var name = Notes?.SourceExcerpts == null ? Notes?.Title : null; // “Source excerpts” is a mode label, not a meeting name.
             if (string.IsNullOrEmpty(name)) return Title;
             var local = StartedAt.ToLocalTime();
             return (local.Year == DateTime.Now.Year ? local.ToString("M月d日") : local.ToString("yyyy年M月d日")) + " " + name;
@@ -339,7 +339,50 @@ public sealed partial class SessionStore
         foreach (var id in ids) SaveNow(id);
     }
 
+    // Serialize disk writers so a timer flush started before a manual generation cannot
+    // overwrite the result after the UI has acknowledged it as saved.
+    private readonly object saveWriter = new();
+
+    public bool TryCommitNotes(string id, MeetingNotes notes, CancellationToken ct)
+    {
+        lock (saveWriter)
+        {
+            ct.ThrowIfCancellationRequested();
+            var snapshot = Snapshot(id);
+            if (snapshot == null) return false;
+            snapshot.Notes = notes;
+            var file = Path.Combine(Folder(id), "session.json");
+            var pending = file + ".notes.tmp";
+            try
+            {
+                File.WriteAllText(pending, JsonSerializer.Serialize(snapshot, Json.Options));
+                lock (gate)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var current = sessions.FirstOrDefault(s => s.Id == id);
+                    if (current == null) return false;
+                    File.Move(pending, file, true);
+                    current.Notes = notes;
+                    // Keep concurrent unrelated edits dirty: their scheduled save uses the new notes.
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                Log.Debug($"store: notes commit failed {e.GetType().Name}");
+                return false;
+            }
+            finally { try { File.Delete(pending); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+        }
+        Changed?.Invoke();
+        return true;
+    }
+
     public void SaveNow(string id)
+    {
+        lock (saveWriter) SaveNowCore(id);
+    }
+
+    private void SaveNowCore(string id)
     {
         string json;
         lock (gate)

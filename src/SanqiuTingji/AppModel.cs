@@ -68,123 +68,103 @@ public sealed class AppModel
     public double ElapsedSeconds => Meeting?.ElapsedSeconds ?? 0;
     public void SetPaused(bool paused) => Meeting?.SetPaused(paused);
     public string? LiveSessionId => Meeting?.SessionId;
-    public string? CliGeneratingId { get; private set; }
-    public string? CliGeneratingStatus { get; private set; }
-    public DateTime? CliGeneratingStartedAt { get; private set; }
     public bool CliBridgeReady => CliBridge.FromSettings(Settings).IsReady;
     public bool ActiveCliReady => Settings.AiMode == AiEngineMode.LocalCli && CliBridgeReady;
     public bool ActiveCloudReady => Settings.AiMode == AiEngineMode.CloudApi && Ai.HasKey;
-    private CancellationTokenSource? cliNotesCts;
 
-    public async Task<NotesImportResult> GenerateNotesViaCloudAsync(string sessionId)
+    // The dispatcher owns these requests; queued imports keep their own identity and token.
+    public sealed class NotesRun(AiEngineMode mode, CancellationToken external) : IDisposable
     {
-        if (!Ai.HasKey || Ai.Current == null)
-            return new NotesImportResult(false, "尚未配置在线云端 API Key，请先在「设置 › AI 引擎」填写并验证。");
-        var session = Store.Snapshot(sessionId);
-        if (session == null || session.Lines.Count == 0)
-            return new NotesImportResult(false, "该会议暂无逐字稿。");
+        internal CancellationTokenSource Source { get; } = CancellationTokenSource.CreateLinkedTokenSource(external);
+        public DateTime StartedAt { get; } = DateTime.UtcNow;
+        public bool IsCancelling => Source.IsCancellationRequested;
+        internal Task CancellationCallbacks { get; private set; } = Task.CompletedTask;
+        internal void Cancel() => CancellationCallbacks = Source.CancelAsync();
+        internal string Progress { get; set; } = "纪要任务已提交";
+        public string Status => IsCancelling
+            ? L.T(mode == AiEngineMode.CloudApi ? "正在取消云端 API 任务…" : "正在取消本地 CLI 任务…") : L.T(Progress);
+        public void Dispose() => Source.Dispose();
+    }
+    private readonly Dictionary<string, NotesRun> notesRuns = [];
+    private readonly SemaphoreSlim notesSlot = new(1, 1);
+    public NotesRun? NotesRunFor(string id) => notesRuns.GetValueOrDefault(id);
 
-        CliGeneratingId = sessionId;
-        CliGeneratingStartedAt = DateTime.UtcNow;
-        CliGeneratingStatus = $"正在通过云端 API（{Ai.Describe}）总结纪要…";
-        Ui(() => NotesChanged?.Invoke());
+    public void CancelNotes(string id)
+    {
+        ui.VerifyAccess();
+        if (NotesRunFor(id) is not { IsCancelling: false } run) return;
+        run.Cancel();
+        NotesChanged?.Invoke();
+    }
+
+    public Task<NotesImportResult> GenerateNotesViaCloudAsync(string sessionId, CancellationToken ct = default) =>
+        GenerateNotesAsync(sessionId, AiEngineMode.CloudApi, ct);
+    public Task<NotesImportResult> GenerateNotesViaCliAsync(string sessionId, CancellationToken ct = default) =>
+        GenerateNotesAsync(sessionId, AiEngineMode.LocalCli, ct);
+
+    private async Task<NotesImportResult> GenerateNotesAsync(string sessionId, AiEngineMode mode, CancellationToken ct)
+    {
+        ui.VerifyAccess();
+        if (notesRuns.ContainsKey(sessionId) || Notes.GeneratingId == sessionId)
+            return new(false, L.T("本场会议正在整理纪要。"));
+        using var run = new NotesRun(mode, ct);
+        notesRuns.Add(sessionId, run);
+        var token = run.Source.Token;
+        var acquired = false;
         try
         {
-            await Notes.Update(sessionId, final: true);
-            if (Notes.Status is NotesEngine.State.Idle && Store.Snapshot(sessionId)?.Notes is { IsEmpty: false } n)
+            NotesChanged?.Invoke();
+            await notesSlot.WaitAsync(token);
+            acquired = true;
+            token.ThrowIfCancellationRequested();
+            void Progress(string message) => Ui(() =>
             {
-                Say($"纪要已生成：{n.Topics.Count} 个议题，{n.Todos.Count} 项待办");
-                return new NotesImportResult(true, "已通过云端 API 生成纪要", n, n.Topics.Count, n.Conclusions.Count, n.Todos.Count, n.Terms.Count);
+                if (NotesRunFor(sessionId) != run || run.IsCancelling) return;
+                run.Progress = message;
+                NotesChanged?.Invoke();
+            });
+            // Select the template on its owner thread; even waiting on the store lock belongs off it.
+            var templateId = await Task.Run(() => Store.Get(sessionId)?.TemplateId, token);
+            token.ThrowIfCancellationRequested();
+            var template = NoteTemplates.Find(templateId ?? Settings.DefaultTemplateId, MyTemplates);
+            NotesImportResult result;
+            if (mode == AiEngineMode.CloudApi)
+            {
+                result = await Notes.Update(sessionId, final: true, ct: token, selectedTemplate: template, onProgress: Progress);
             }
-            var reason = Notes.Status switch
+            else
             {
-                NotesEngine.State.InvalidKey => "云端 API Key 无效或无权限，请在「设置 › AI 引擎」核对。",
-                NotesEngine.State.RateLimited => "云端 API 触发限流，请稍后再试。",
-                NotesEngine.State.NoKey => "尚未配置云端 API Key。",
-                _ => "云端 API 返回失败或超时，请检查网络、模型名与额度。",
-            };
-            return new NotesImportResult(false, reason);
-        }
-        catch (Exception e)
-        {
-            Log.Debug($"cloud notes: failed {e.Message}");
-            return new NotesImportResult(false, $"云端 API 生成失败：{e.Message}");
-        }
-        finally
-        {
-            CliGeneratingId = null;
-            CliGeneratingStatus = null;
-            CliGeneratingStartedAt = null;
-            Ui(() => NotesChanged?.Invoke());
-        }
-    }
-
-    public void CancelCliNotes()
-    {
-        if (CliGeneratingId != null)
-        {
-            CliGeneratingStatus = "正在取消本地 CLI 任务…";
-            Ui(() => NotesChanged?.Invoke());
-        }
-        try { cliNotesCts?.Cancel(); } catch { }
-    }
-
-    public async Task<NotesImportResult> GenerateNotesViaCliAsync(string sessionId, CancellationToken ct = default)
-    {
-        var config = CliBridge.FromSettings(Settings);
-        if (!config.IsReady)
-            return new NotesImportResult(false, "未启用本地 CLI，请先在「设置 › 本地 CLI」中配置。");
-
-        var session = Store.Snapshot(sessionId);
-        if (session == null || session.Lines.Count == 0)
-            return new NotesImportResult(false, "该会议暂无逐字稿。");
-
-        CancelCliNotes();
-        cliNotesCts?.Dispose();
-        cliNotesCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var token = cliNotesCts.Token;
-
-        CliGeneratingId = sessionId;
-        CliGeneratingStartedAt = DateTime.UtcNow;
-        var presetName = CliBridge.FindPreset(config.PresetId).Name;
-        CliGeneratingStatus = $"正在通过 {presetName} 静默整理纪要…";
-        Ui(() => NotesChanged?.Invoke());
-        try
-        {
-            var runner = CliBridge.CreateRunner(config);
-            var template = TemplateFor(session);
-            var result = await NotesWorkshop.GenerateWithRunnerAsync(
-                Store, sessionId, runner, template, Glossary,
-                language: "Simplified Chinese",
-                maxChunkChars: config.RecommendedMaxChunkChars,
-                onProgress: msg =>
-                {
-                    CliGeneratingStatus = msg;
-                    Ui(() => NotesChanged?.Invoke());
-                },
-                ct: token);
+                var config = CliBridge.FromSettings(Settings);
+                if (!config.IsReady) return new(false, L.T("本地 CLI 未配置，请前往设置。"));
+                result = await NotesWorkshop.GenerateWithRunnerAsync(Store, sessionId, CliBridge.CreateRunner(config),
+                    template, Glossary, language: "Simplified Chinese", maxChunkChars: config.RecommendedMaxChunkChars,
+                    onProgress: Progress, ct: token);
+            }
+            // The engine has decided the commit outcome; a later click can't change that result.
             if (result.Success)
             {
-                Notes.Show(sessionId);
-                Say($"纪要已生成：{result.TopicCount} 个议题，{result.TodoCount} 项待办");
+                if (mode == AiEngineMode.LocalCli && Notes.ShownId == sessionId) Notes.Show(sessionId);
+                Say(L.F("纪要已生成：{0} 个议题，{1} 项待办", result.TopicCount, result.TodoCount));
             }
             return result;
         }
-        catch (OperationCanceledException)
+        catch (Exception) when (token.IsCancellationRequested)
         {
-            return new NotesImportResult(false, "已取消本次纪要整理。");
+            throw new OperationCanceledException(token);
         }
         catch (Exception e)
         {
-            Log.Debug($"cli notes: failed {e.Message}");
-            return new NotesImportResult(false, $"本地 CLI 生成失败：{e.Message}");
+            Log.Debug($"notes: {mode} failed ({e.GetType().Name})");
+            return new(false, e.Message);
         }
         finally
         {
-            CliGeneratingId = null;
-            CliGeneratingStatus = null;
-            CliGeneratingStartedAt = null;
-            Ui(() => NotesChanged?.Invoke());
+            // CancelAsync marks the token immediately, but tearing down HTTP/processes may take longer.
+            try { await run.CancellationCallbacks; }
+            catch (Exception e) { Log.Debug($"notes: cancellation callback failed ({e.GetType().Name})"); }
+            notesRuns.Remove(sessionId);
+            if (acquired) notesSlot.Release();
+            NotesChanged?.Invoke();
         }
     }
 
@@ -563,7 +543,7 @@ public sealed class AppModel
     {
         noticeTimer?.Dispose();
         Imports.CancelAll();
-        CancelCliNotes();
+        foreach (var id in notesRuns.Keys.ToArray()) CancelNotes(id);
         if (IsListening) Meeting!.Stop();
         Store.Flush();
     }

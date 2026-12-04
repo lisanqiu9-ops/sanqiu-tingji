@@ -42,7 +42,11 @@ public partial class MainWindow : Window
     private string? notesKey;
     private int glossaryRevision;
     private readonly System.Windows.Threading.DispatcherTimer cliTickTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
-    private readonly System.Windows.Threading.DispatcherTimer cliDoneTimer = new() { Interval = TimeSpan.FromSeconds(3.5) };
+    private Session? shownSession;
+    private Session? pendingTranscript;
+    private int storeRefreshQueued;
+    private sealed record NotesOutcome(bool Saved, string Message, bool Failed = false);
+    private readonly Dictionary<string, NotesOutcome> notesOutcomes = [];
     private readonly System.Windows.Threading.DispatcherTimer toastTimer = new() { Interval = TimeSpan.FromSeconds(2.6) };
     private bool cliAnimRunning;
 
@@ -54,7 +58,6 @@ public partial class MainWindow : Window
         searchTimer.Tick += (_, _) => { searchTimer.Stop(); RefreshList(); };
         listTimer.Tick += (_, _) => { listTimer.Stop(); RefreshList(); };
         cliTickTimer.Tick += (_, _) => UpdateCliProgressClock();
-        cliDoneTimer.Tick += (_, _) => HideCliDoneBanner();
         toastTimer.Tick += (_, _) => HideGlassToast();
         InitAudioPlayback();
         InitMediaImport();
@@ -68,7 +71,7 @@ public partial class MainWindow : Window
                 e.Handled = true;
             }
         };
-        Closed += (_, _) => { DisposeAudioPlayback(); DisposeMediaImport(); DisposeNotices(); searchTimer.Stop(); listTimer.Stop(); cliTickTimer.Stop(); cliDoneTimer.Stop(); toastTimer.Stop(); StopCliMotion(); };
+        Closed += (_, _) => { DisposeAudioPlayback(); DisposeMediaImport(); DisposeNotices(); model.NotesChanged -= RefreshNotesControls; model.Store.Changed -= QueueStoreRefresh; searchTimer.Stop(); listTimer.Stop(); cliTickTimer.Stop(); toastTimer.Stop(); StopCliMotion(); };
         StateChanged += (_, _) =>
         {
             UpdateMaximizeChrome();
@@ -90,8 +93,8 @@ public partial class MainWindow : Window
         Height = Math.Min(Height, area.Height * 0.92);
         LinesList.ItemsSource = lines;
         PropertyChangedEventManager.AddHandler(L.Instance, LanguageChanged, "Item[]");
-        model.Store.Changed += () => Dispatcher.BeginInvoke(RequestList);
-        model.NotesChanged += RefreshSelectedDetails;
+        model.Store.Changed += QueueStoreRefresh;
+        model.NotesChanged += RefreshNotesControls;
         // 加入词库 buttons in the notes show what the glossary knows.
         model.Glossary.Changed += () => Dispatcher.BeginInvoke(() => { glossaryRevision++; RefreshSelectedDetails(); });
         Refresh();
@@ -171,6 +174,16 @@ public partial class MainWindow : Window
 
     /// The list and details again, soon: now if they were last drawn over a second ago, else once
     /// that second is up; when the window is minimised, as it comes back.
+    private void QueueStoreRefresh()
+    {
+        if (Interlocked.Exchange(ref storeRefreshQueued, 1) != 0) return;
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
+        {
+            Interlocked.Exchange(ref storeRefreshQueued, 0);
+            RequestList();
+        }));
+    }
+
     private void RequestList()
     {
         listPending = true;
@@ -247,6 +260,8 @@ public partial class MainWindow : Window
         if (row == null)
         {
             selected = null;
+            shownSession = pendingTranscript = null;
+            UpdateCliProgressBanner(false);
             lines.Clear();
             refreshingList = false;
             searchRevision++;
@@ -285,36 +300,33 @@ public partial class MainWindow : Window
         if (!TitleBox.IsKeyboardFocused) TitleBox.Text = DisplayTitle(s);
         UiText.Set(MetaText, "Text", () => L.F("{0:yyyy年M月d日 HH:mm} · 时长 {1} · {2} 句{3}", s.StartedAt.ToLocalTime(), Minutes(s), s.Lines.Count, (s.Id == model.LiveSessionId ? " · 正在记录" : "")) + LibraryMeta(s.Id));
         if (switched) lines.Clear();
+        shownSession = s;
+        var chooseTab = !keepTab && switched;
+        var preferNotes = s.Notes is { IsEmpty: false } || model.NotesRunFor(id) != null || notesOutcomes.ContainsKey(id);
         if (model.Store.Snapshot(id) is { } snap)
         {
-            LineVM.Sync(lines, snap);
+            pendingTranscript = snap;
+            if ((chooseTab ? !preferNotes : TabLines.IsChecked == true) || SearchBox.Text.Trim().Length > 0) SyncVisibleTranscript();
             RenderSpeakers(snap);
             RefreshAudioPane(snap, switched);
         }
         RenderTemplateBox(s);
-        var generating = model.Notes.GeneratingId == id || model.CliGeneratingId == id;
-        var cliBusy = model.CliGeneratingId == id;
+        RefreshNotesControls();
         var hasLines = s.Lines.Count > 0;
         ExportBtn.Visibility = hasLines ? Visibility.Visible : Visibility.Collapsed;
         NotesTools.Visibility = hasLines ? Visibility.Visible : Visibility.Collapsed;
-        UpdateCliProgressBanner(cliBusy);
-        UiText.Set(NotesBtn, "Content", () => generating ? "生成中…" : s.Notes is { IsEmpty: false } ? "重新生成" : "生成纪要");
-        NotesBtn.IsEnabled = !generating && s.Id != model.LiveSessionId;
-        WorkshopBtn.IsEnabled = !generating && s.Id != model.LiveSessionId;
-        var tabWillSwitch = !keepTab && switched && ((s.Notes is { IsEmpty: false }) != (TabNotes.IsChecked == true));
+        var tabWillSwitch = chooseTab && (preferNotes ? TabNotes.IsChecked != true : TabLines.IsChecked != true);
         if (switched && !tabWillSwitch) Motion.FadeIn(Detail, ms: 160);
-        UiText.Set(NotesBtn, "ToolTip", () => cliBusy ? (model.CliGeneratingStatus ?? "正在整理纪要…")
-            : generating ? L.T("AI 正在通读整场会议…")
-            : s.Notes?.UpdatedAt is { } at ? L.F("纪要更新于 {0:M月d日 HH:mm}", at.ToLocalTime())
+        UiText.Set(NotesBtn, "ToolTip", () => s.Notes?.UpdatedAt is { } at ? L.F("纪要更新于 {0:M月d日 HH:mm}", at.ToLocalTime())
             : model.Settings.AiMode == AiEngineMode.CloudApi
                 ? (model.Ai.HasKey ? $"通过在线云端 API（{model.Ai.Describe}）生成纪要" : "在线云端 API 未配置，点击前往「设置 › AI 引擎」")
                 : (model.CliBridgeReady ? $"通过本地 CLI（{CliBridge.FindPreset(model.Settings.CliNotesPreset).Name}）生成纪要" : "本地 CLI 未配置，点击前往设置或手工工坊"));
         var names = SpeakerLabels.Names(s);
         var builtIn = model.TemplateFor(s).BuiltIn;
-        var key = string.Join("|", s.Id, L.Language, model.Settings.AiMode, model.Ai.HasKey, model.Ai.Describe, model.CliBridgeReady, cliBusy, model.Settings.CliNotesPreset, glossaryRevision, builtIn,
+        var key = string.Join("|", s.Id, L.Language, model.Settings.AiMode, model.Ai.HasKey, model.Ai.Describe, model.CliBridgeReady, model.Settings.CliNotesPreset, glossaryRevision, builtIn,
             string.Join(",", names.OrderBy(n => n.Key).Select(n => $"{n.Key}={n.Value}")),
             s.Notes is { IsEmpty: false } ? System.Text.Json.JsonSerializer.Serialize(s.Notes) : "");
-        if (key == notesKey && NotesHost.Content != null) { FinishDetail(s, keepTab, switched); return; }
+        if (key == notesKey && NotesHost.Content != null) { FinishDetail(chooseTab, preferNotes); return; }
         notesKey = key;
         var emptyNotesHint = model.Settings.AiMode == AiEngineMode.CloudApi
             ? (model.Ai.HasKey
@@ -326,9 +338,7 @@ public partial class MainWindow : Window
         NotesHost.Content = s.Notes is { IsEmpty: false } n
             ? NotesRenderer.Build(n, s.StartedAt, 14, cards: true, names: names, localizeHeadings: builtIn,
                 termCard: BuildTermCard)
-            : cliBusy
-                ? BuildNotesSkeleton()
-                : new Border
+            : new Border
                 {
                     Style = (Style)FindResource("Panel"),
                     Child = new TextBlock
@@ -337,14 +347,40 @@ public partial class MainWindow : Window
                         Text = emptyNotesHint,
                     },
                 };
-        FinishDetail(s, keepTab, switched);
+        FinishDetail(chooseTab, preferNotes);
     }
 
-    private void FinishDetail(Session s, bool keepTab, bool switched)
+    private void SyncVisibleTranscript()
     {
-        if (!keepTab && switched)
+        if (pendingTranscript is not { } snapshot) return;
+        pendingTranscript = null;
+        LineVM.Sync(lines, snapshot);
+    }
+
+    // Progress may arrive many times per chunk. Never touch the store, transcript or notes cards here.
+    private void RefreshNotesControls()
+    {
+        if (shownSession is not { } session || selected != session.Id) return;
+        var run = model.NotesRunFor(session.Id);
+        var busy = run != null || model.Notes.GeneratingId == session.Id;
+        NotesBtn.IsEnabled = WorkshopBtn.IsEnabled = !busy && selected != model.LiveSessionId;
+        NotesBtn.Content = L.T(run?.IsCancelling == true ? "正在取消…" : busy ? "生成中…"
+            : session.Notes is { IsEmpty: false } ? "重新生成" : "生成纪要");
+        UpdateCliProgressBanner(run != null);
+        NotesHost.Visibility = run != null && session.Notes is not { IsEmpty: false } ? Visibility.Collapsed : Visibility.Visible;
+        if (busy) notesOutcomes.Remove(session.Id);
+        var outcome = notesOutcomes.GetValueOrDefault(session.Id);
+        CliDoneBanner.Visibility = outcome == null ? Visibility.Collapsed : Visibility.Visible;
+        if (outcome == null) return;
+        CliDoneText.Text = outcome.Failed ? L.F("纪要生成失败：{0}", outcome.Message) : L.T(outcome.Message);
+        CliDoneText.Foreground = outcome.Saved ? Theme.OnAir : outcome.Failed ? (Brush)FindResource("Warn") : Theme.Grey;
+    }
+
+    private void FinishDetail(bool chooseTab, bool preferNotes)
+    {
+        if (chooseTab)
         {
-            if (s.Notes is { IsEmpty: false }) TabNotes.IsChecked = true;
+            if (preferNotes) TabNotes.IsChecked = true;
             else TabLines.IsChecked = true;
         }
         QueueSearch();
@@ -391,6 +427,7 @@ public partial class MainWindow : Window
         LinesScroll.Visibility = linesOn ? Visibility.Visible : Visibility.Collapsed;
         AudioPane.Visibility = audio ? Visibility.Visible : Visibility.Collapsed;
         UpdateTabThumb(animate: IsLoaded);
+        if (linesOn) SyncVisibleTranscript();
         if (audio && selected != null && model.Store.Snapshot(selected) is { } snap)
             RefreshAudioPane(snap, sessionSwitched: false);
         if (IsLoaded)
@@ -884,7 +921,7 @@ public partial class MainWindow : Window
 
     private async void Generate_Click(object sender, RoutedEventArgs e)
     {
-        if (selected == null) return;
+        if (selected == null || model.NotesRunFor(selected) != null || model.Notes.GeneratingId == selected) return;
         var id = selected;
         var isCloud = model.Settings.AiMode == AiEngineMode.CloudApi;
 
@@ -898,14 +935,8 @@ public partial class MainWindow : Window
                     ((App)Application.Current).OpenSettings(aiEngineTab: true);
                 return;
             }
-            TabNotes.IsChecked = true;
-            HideCliDoneBanner();
-            var cloudResult = await model.GenerateNotesViaCloudAsync(id);
-            HandleGenerateResult(id, cloudResult, "在线云端 API 生成失败");
-            return;
         }
-
-        if (!model.CliBridgeReady)
+        else if (!model.CliBridgeReady)
         {
             if (Dialog.Confirm(this, "尚未检测到可用本地 CLI",
                     "当前为「本地 CLI 桥接」模式，但尚未检测到已安装的 CLI 工具。\n\n你可以前往「设置 › AI 引擎」切换在线云端 API，或先用「手工工坊」。",
@@ -915,46 +946,32 @@ public partial class MainWindow : Window
         }
 
         TabNotes.IsChecked = true;
-        HideCliDoneBanner();
-        var cliResult = await model.GenerateNotesViaCliAsync(id);
-        HandleGenerateResult(id, cliResult, "本地 CLI 生成失败");
+        var attempt = new object();
+        manualAttempts[id] = attempt;
+        notesOutcomes.Remove(id);
+        NotesOutcome outcome;
+        try
+        {
+            var result = isCloud ? await model.GenerateNotesViaCloudAsync(id) : await model.GenerateNotesViaCliAsync(id);
+            outcome = result.Success ? new(true, "纪要已保存") : new(false, result.Message, Failed: true);
+        }
+        catch (OperationCanceledException)
+        {
+            outcome = new(false, "已取消本次纪要整理。");
+        }
+        if (manualAttempts.GetValueOrDefault(id) != attempt) return;
+        manualAttempts.Remove(id);
+        if (model.NotesRunFor(id) != null) return;
+        notesOutcomes[id] = outcome;
+        if (selected == id) RefreshNotesControls();
+        // Store.Changed already queued the saved notes. Don't redraw the tree or transcript again here.
     }
 
-    private void HandleGenerateResult(string id, NotesImportResult result, string failTitle)
-    {
-        notesKey = "";
-        RefreshList();
-        if (selected == id)
-        {
-            ShowDetail(id, keepTab: true);
-            if (result.Success)
-            {
-                AnimateNotesReveal();
-                ShowCliDoneBanner($"纪要已生成 · {result.TopicCount} 个议题 · {result.TodoCount} 项待办 · {result.TermCount} 个术语");
-            }
-            else if (!result.Message.Contains("已取消"))
-            {
-                if (Dialog.Confirm(this, failTitle, result.Message + "\n\n是否改用「手工工坊」复制提示词？", "打开手工工坊"))
-                    OpenWorkshop(id);
-            }
-        }
-        else if (result.Success)
-        {
-            var title = model.Store.Get(id)?.DisplayTitle ?? "后台会议";
-            ShowGlassToast($"「{title}」纪要已生成");
-        }
-        else if (!result.Message.Contains("已取消"))
-        {
-            var title = model.Store.Get(id)?.DisplayTitle ?? "后台会议";
-            ShowGlassToast($"「{title}」纪要生成失败，请切回查看");
-        }
-    }
+    private readonly Dictionary<string, object> manualAttempts = [];
 
     private void CliCancel_Click(object sender, RoutedEventArgs e)
     {
-        CliCancelBtn.IsEnabled = false;
-        CliStatusText.Text = "正在取消本地 CLI 任务…";
-        model.CancelCliNotes();
+        if (selected != null) model.CancelNotes(selected);
     }
 
     private void UpdateCliProgressBanner(bool busy)
@@ -963,7 +980,6 @@ public partial class MainWindow : Window
         if (busy)
         {
             CliProgressBanner.Visibility = Visibility.Visible;
-            CliCancelBtn.IsEnabled = true;
             UpdateCliProgressClock();
             if (!cliTickTimer.IsEnabled) cliTickTimer.Start();
             StartCliMotion();
@@ -978,9 +994,10 @@ public partial class MainWindow : Window
 
     private void UpdateCliProgressClock()
     {
-        if (model.CliGeneratingId == null) return;
-        CliStatusText.Text = model.CliGeneratingStatus ?? "正在通过本地 CLI 静默整理纪要…";
-        var elapsed = model.CliGeneratingStartedAt is { } at ? DateTime.UtcNow - at : TimeSpan.Zero;
+        if (selected == null || model.NotesRunFor(selected) is not { } run) return;
+        CliCancelBtn.IsEnabled = !run.IsCancelling;
+        CliStatusText.Text = run.Status;
+        var elapsed = DateTime.UtcNow - run.StartedAt;
         if (elapsed < TimeSpan.Zero) elapsed = TimeSpan.Zero;
         CliElapsedText.Text = $"{(int)elapsed.TotalMinutes:00}:{elapsed.Seconds:00}";
     }
@@ -1014,56 +1031,6 @@ public partial class MainWindow : Window
         CliPulseDot.Opacity = 1;
         CliSweepTransform.BeginAnimation(TranslateTransform.XProperty, null);
         CliSweepTransform.X = -130;
-    }
-
-    private void AnimateNotesReveal() => Motion.Reveal(NotesHost, offsetY: 8, ms: 220);
-
-    private void ShowCliDoneBanner(string text)
-    {
-        cliDoneTimer.Stop();
-        CliDoneText.Text = text;
-        CliDoneBanner.Visibility = Visibility.Visible;
-        Motion.FadeIn(CliDoneBanner, ms: 180);
-        cliDoneTimer.Start();
-    }
-
-    private void HideCliDoneBanner()
-    {
-        cliDoneTimer.Stop();
-        if (CliDoneBanner != null && CliDoneBanner.Visibility == Visibility.Visible)
-            Motion.FadeOut(CliDoneBanner, ms: 200);
-    }
-
-    private UIElement BuildNotesSkeleton()
-    {
-        static Border Bar(double width, double height, double bottom = 10) => new()
-        {
-            Width = width, Height = height, HorizontalAlignment = HorizontalAlignment.Left,
-            CornerRadius = new CornerRadius(height / 2), Margin = new Thickness(0, 0, 0, bottom),
-            Background = new SolidColorBrush(Color.FromRgb(0xE8, 0xEC, 0xF5)),
-        };
-
-        Border Card(params UIElement[] items)
-        {
-            var sp = new StackPanel();
-            foreach (var i in items) sp.Children.Add(i);
-            return new Border { Style = (Style)FindResource("PanelFlat"), Child = sp };
-        }
-
-        var root = new StackPanel();
-        root.Children.Add(Card(Bar(68, 11, 12), Bar(480, 14, 8), Bar(360, 14, 0)));
-        root.Children.Add(Card(Bar(92, 11, 14), Bar(220, 16, 12), Bar(420, 12, 8), Bar(390, 12, 8), Bar(310, 12, 0)));
-        root.Children.Add(Card(Bar(78, 11, 12), Bar(340, 12, 8), Bar(270, 12, 0)));
-        if (Motion.Enabled)
-        {
-            root.BeginAnimation(OpacityProperty, new DoubleAnimation(0.92, 0.45, TimeSpan.FromMilliseconds(950))
-            {
-                AutoReverse = true,
-                RepeatBehavior = RepeatBehavior.Forever,
-                EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
-            });
-        }
-        return root;
     }
 
     private void Workshop_Click(object sender, RoutedEventArgs e)
@@ -1229,7 +1196,7 @@ public partial class MainWindow : Window
         if ((session.Renamed ?? !session.Title.StartsWith("会议 ")) || L.Language == "zh-CN") return session.DisplayTitle;
         var date = session.StartedAt.ToLocalTime();
         var culture = System.Globalization.CultureInfo.GetCultureInfo(L.Language);
-        return !string.IsNullOrEmpty(session.Notes?.Title)
+        return session.Notes?.SourceExcerpts == null && !string.IsNullOrEmpty(session.Notes?.Title)
             ? date.ToString("m", culture) + " " + session.Notes.Title
             : L.F("会议 {0}", date.ToString("g", culture));
     }

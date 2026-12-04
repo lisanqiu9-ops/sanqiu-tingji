@@ -2350,4 +2350,28 @@
   <data name="实时面板已最小化，单击托盘图标可重新打开。" xml:space="preserve">
     <value>实时面板已最小化，单击托盘图标可重新打开。</value>
   </data>
+  <data name="正在等待整理纪要…" xml:space="preserve"><value>正在等待整理纪要…</value></data>
+  <data name="正在取消云端 API 任务…" xml:space="preserve"><value>正在取消云端 API 任务…</value></data>
+  <data name="正在取消本地 CLI 任务…" xml:space="preserve"><value>正在取消本地 CLI 任务…</value></data>
+  <data name="本场会议正在整理纪要。" xml:space="preserve"><value>本场会议正在整理纪要。</value></data>
+  <data name="该会议暂无逐字稿。" xml:space="preserve"><value>该会议暂无逐字稿。</value></data>
+  <data name="尚未配置云端 API Key。" xml:space="preserve"><value>尚未配置云端 API Key。</value></data>
+  <data name="正在通过云端 API（{0}）整理纪要…" xml:space="preserve"><value>正在通过云端 API（{0}）整理纪要…</value></data>
+  <data name="本地 CLI 未配置，请前往设置。" xml:space="preserve"><value>本地 CLI 未配置，请前往设置。</value></data>
+  <data name="正在调用本地 CLI 整理纪要…" xml:space="preserve"><value>正在调用本地 CLI 整理纪要…</value></data>
+  <data name="纪要已生成：{0} 个议题，{1} 项待办" xml:space="preserve"><value>纪要已生成：{0} 个议题，{1} 项待办</value></data>
+  <data name="正在整理纪要…" xml:space="preserve"><value>正在整理纪要…</value></data>
+  <data name="在线云端 API 生成失败" xml:space="preserve"><value>在线云端 API 生成失败</value></data>
+  <data name="本地 CLI 生成失败" xml:space="preserve"><value>本地 CLI 生成失败</value></data>
+  <data name="已取消本次纪要整理。" xml:space="preserve"><value>已取消本次纪要整理。</value></data>
+  <data name="纪要任务已提交" xml:space="preserve"><value>纪要任务已提交</value></data>
+  <data name="正在准备逐字稿和词库…" xml:space="preserve"><value>正在准备逐字稿和词库…</value></data>
+  <data name="正在等待云端 API 返回纪要…" xml:space="preserve"><value>正在等待云端 API 返回纪要…</value></data>
+  <data name="正在保存纪要…" xml:space="preserve"><value>正在保存纪要…</value></data>
+  <data name="正在分段整理长会议…" xml:space="preserve"><value>正在分段整理长会议…</value></data>
+  <data name="纪要已保存" xml:space="preserve"><value>纪要已保存</value></data>
+  <data name="纪要生成失败：{0}" xml:space="preserve"><value>纪要生成失败：{0}</value></data>
+  <data name="正在取消…" xml:space="preserve"><value>正在取消…</value></data>
+  <data name="生成中…" xml:space="preserve"><value>生成中…</value></data>
+  <data name="重新生成" xml:space="preserve"><value>重新生成</value></data>
 </root>

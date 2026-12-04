@@ -401,13 +401,18 @@ public sealed class Glossary
     /// For the notes: every active term the transcript mentions — spelled right, or still the way
     /// it was misheard (a meeting recorded before the term was added, a sound-alike), then with how
     /// the transcript writes it, so the notes use the right spelling.
-    public List<string> ForNotes(string transcript, string? template)
+    public List<string> ForNotes(string transcript, string? template, CancellationToken ct = default)
     {
-        var heard = FixerFor(template).Fix(transcript).Fixes.GroupBy(f => f.To)
+        ct.ThrowIfCancellationRequested();
+        var heard = FixerFor(template).Fix(transcript, ct).Fixes.GroupBy(f => f.To)
             .ToDictionary(g => g.Key, g => g.Select(f => f.From).Distinct().ToList());
         List<GlossaryTerm> active;
         lock (gate) active = terms.Where(t => Active(t, template)).Select(t => t.Clone()).ToList();
-        return active.Where(t => transcript.Contains(t.Text, StringComparison.OrdinalIgnoreCase) || heard.ContainsKey(t.Text))
+        return active.Where(t =>
+            {
+                ct.ThrowIfCancellationRequested();
+                return transcript.Contains(t.Text, StringComparison.OrdinalIgnoreCase) || heard.ContainsKey(t.Text);
+            })
             .OrderByDescending(t => heard.ContainsKey(t.Text)).ThenByDescending(t => t.Text.Length).Take(40)
             .Select(t =>
             {
@@ -604,15 +609,21 @@ public sealed class TermFixer
 
     public static bool IsLatin(string s) => s.Any(char.IsAsciiLetter) && !s.Any(Pinyin.IsHan);
 
-    public (string Text, IReadOnlyList<TermFix> Fixes) Fix(string text)
+    public (string Text, IReadOnlyList<TermFix> Fixes) Fix(string text, CancellationToken ct = default)
     {
         if (text.Length == 0 || !hasRules) return (text, []);
-        var sounds = text.Select(c => Pinyin.IsHan(c) ? Pinyin.Of(c) : []).ToArray();
+        var sounds = new string[text.Length][];
+        for (var n = 0; n < text.Length; n++)
+        {
+            if ((n & 1023) == 0) ct.ThrowIfCancellationRequested();
+            sounds[n] = Pinyin.IsHan(text[n]) ? Pinyin.Of(text[n]) : [];
+        }
         var sb = new StringBuilder(text.Length + 8);
         var fixes = new List<TermFix>();
         var i = 0;
         while (i < text.Length)
         {
+            ct.ThrowIfCancellationRequested();
             var hit = Exact(text, i) ?? Alike(text, sounds, i);
             if (hit is { } h)
             {
