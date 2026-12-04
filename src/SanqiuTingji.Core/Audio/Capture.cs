@@ -120,6 +120,10 @@ public interface IAudioSource : IDisposable
     event Action<string>? Failed;
     void Start();
     void Stop();
+    /// Called with recording admission closed. A live source may release the device during the
+    /// break; it must not release old device buffers into a new recording stretch.
+    void BeforePause() { }
+    void AfterPause() { }
     /// A file read faster than real time may wait for the decoder; live audio never can.
     bool CanWait => false;
 }
@@ -133,11 +137,11 @@ public sealed class LoopbackSource : IAudioSource
     private WasapiLoopbackCapture? capture;
     private Resampler? resampler;
     private volatile bool running;
+    private readonly object deviceGate = new();
 
     public void Start()
     {
-        running = true;
-        Open();
+        lock (deviceGate) { running = true; Open(); }
     }
 
     private void Open()
@@ -154,13 +158,14 @@ public sealed class LoopbackSource : IAudioSource
                 var mono = Resampler.ToMonoFloat(e.Buffer, e.BytesRecorded, format);
                 Samples?.Invoke(resampler.Process(mono));
             };
+            var opened = capture;
             capture.RecordingStopped += (_, e) =>
             {
                 if (e.Exception != null) Log.Debug($"loopback: stopped {e.Exception.Message}");
                 if (running)
                 {
                     // Device change or an error: reopen on the (new) default device.
-                    Task.Delay(500).ContinueWith(_ => { if (running) Reopen(); });
+                    Task.Delay(500).ContinueWith(_ => { if (running) Reopen(opened); });
                 }
             };
             capture.StartRecording();
@@ -172,16 +177,23 @@ public sealed class LoopbackSource : IAudioSource
         }
     }
 
-    private void Reopen()
+    private void Reopen(WasapiCapture stopped)
     {
-        try { capture?.Dispose(); } catch { }
-        Open();
+        lock (deviceGate)
+        {
+            if (!running || capture != stopped) return;
+            try { capture.Dispose(); } catch { }
+            Open();
+        }
     }
 
     public void Stop()
     {
-        running = false;
-        try { capture?.StopRecording(); } catch { }
+        lock (deviceGate)
+        {
+            running = false;
+            try { capture?.StopRecording(); } catch { }
+        }
     }
 
     public void Dispose()
@@ -200,14 +212,15 @@ public sealed class MicSource : IAudioSource
     private readonly Func<string?> pick;
     private WasapiCapture? capture;
     private volatile bool running;
+    private readonly object deviceGate = new();
 
     public MicSource(string? deviceId = null) : this(() => deviceId) { }
     public MicSource(Func<string?> pick) => this.pick = pick;
+    internal IAudioSource Fresh() => new MicSource(pick);
 
     public void Start()
     {
-        running = true;
-        Open();
+        lock (deviceGate) { running = true; Open(); }
     }
 
     private void Open()
@@ -228,10 +241,11 @@ public sealed class MicSource : IAudioSource
                 if (e.BytesRecorded == 0) return;
                 Samples?.Invoke(resampler.Process(Resampler.ToMonoFloat(e.Buffer, e.BytesRecorded, format)));
             };
+            var opened = capture;
             capture.RecordingStopped += (_, e) =>
             {
                 if (e.Exception != null) Log.Debug($"mic: stopped {e.Exception.Message}");
-                if (running) Task.Delay(1000).ContinueWith(_ => { if (running) Reopen(); });
+                if (running) Task.Delay(1000).ContinueWith(_ => { if (running) Reopen(opened); });
             };
             capture.StartRecording();
         }
@@ -242,16 +256,23 @@ public sealed class MicSource : IAudioSource
         }
     }
 
-    private void Reopen()
+    private void Reopen(WasapiCapture stopped)
     {
-        try { capture?.Dispose(); } catch { }
-        Open();
+        lock (deviceGate)
+        {
+            if (!running || capture != stopped) return;
+            try { capture.Dispose(); } catch { }
+            Open();
+        }
     }
 
     public void Stop()
     {
-        running = false;
-        try { capture?.StopRecording(); } catch { }
+        lock (deviceGate)
+        {
+            running = false;
+            try { capture?.StopRecording(); } catch { }
+        }
     }
 
     public void Dispose()
@@ -284,8 +305,9 @@ public sealed class BothEnds(IAudioSource pc, IAudioSource? mic, Func<bool>? mut
 /// sample count would fall behind the microphone's (and a sentence cut off by a pause would never
 /// see the quiet that ends it). Silence fills any gap longer than `Slack`, on arrival and from a
 /// timer, so sample n is always about n / 16000 s after Start.
-public sealed class SteadySource(IAudioSource inner, Func<double>? clock = null) : IAudioSource
+public sealed class SteadySource(IAudioSource source, Func<double>? clock = null) : IAudioSource
 {
+    private readonly IAudioSource inner = DeviceBoundary.Wrap(source);
     public event Action<float[]>? Samples;
     public event Action<string>? Failed;
     private const int Rate = 16000;
@@ -295,8 +317,22 @@ public sealed class SteadySource(IAudioSource inner, Func<double>? clock = null)
     private readonly Stopwatch watch = new();
     private Timer? timer;
     private long sent;
+    private bool onBreak;
 
     private double Now => clock?.Invoke() ?? watch.Elapsed.TotalSeconds;
+
+    public void BeforePause()
+    {
+        lock (gate) onBreak = true;
+        inner.BeforePause();
+    }
+
+    public void AfterPause()
+    {
+        inner.AfterPause();
+        // The silence filler must not backfill a suspended PC or the slack just before resume.
+        lock (gate) { sent = (long)(Now * Rate); onBreak = false; }
+    }
 
     public void Start()
     {
@@ -314,6 +350,7 @@ public sealed class SteadySource(IAudioSource inner, Func<double>? clock = null)
     {
         lock (gate)
         {
+            if (onBreak) return;
             // The gap before this chunk arrived: the chunk itself ends now.
             Fill((long)(Now * Rate) - chunk.Length);
             sent += chunk.Length;
@@ -324,7 +361,7 @@ public sealed class SteadySource(IAudioSource inner, Func<double>? clock = null)
     /// Called from the timer (or a test): silence up to the clock when nothing came in.
     public void Tick()
     {
-        lock (gate) Fill((long)(Now * Rate) - Slack / 2);
+        lock (gate) { if (!onBreak) Fill((long)(Now * Rate) - Slack / 2); }
     }
 
     private void Fill(long upTo)

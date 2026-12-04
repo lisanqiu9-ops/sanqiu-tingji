@@ -255,9 +255,7 @@ public partial class App : Application
         };
         if (listening)
         {
-            var started = Model.LiveSessionId is { } sid ? Model.Store.Get(sid)?.StartedAt : null;
-            var elapsed = started is { } at ? Math.Max(0, (DateTime.UtcNow - at).TotalSeconds) : 0;
-            rightStatus.Text = TranscriptExport.Clock(elapsed);
+            rightStatus.Text = TranscriptExport.Clock(Model.ElapsedSeconds);
             rightStatus.FontFamily = new System.Windows.Media.FontFamily("Consolas, Microsoft YaHei UI");
         }
         else
@@ -271,11 +269,11 @@ public partial class App : Application
         leftStatus.Children.Add(new System.Windows.Shapes.Ellipse
         {
             Width = 7, Height = 7, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 7, 0),
-            Fill = listening ? Theme.Danger : Theme.Grey2,
+            Fill = listening && !Model.IsPaused ? Theme.Danger : Theme.Grey2,
         });
         leftStatus.Children.Add(new TextBlock
         {
-            Text = listening ? "正在收听" : Brand.Name,
+            Text = listening ? L.T(Model.IsPaused ? "已暂停" : "收听中") : Brand.Name,
             FontSize = 12,
             FontWeight = FontWeights.SemiBold,
             Foreground = listening ? Theme.Ink : Theme.Grey,
@@ -334,7 +332,8 @@ public partial class App : Application
         {
             Item("\uE8A7", "展开实时听记", ShowLive, primary: true, hint: "左键单击");
             Item("\uE737", L.T("显示主窗口"), OpenMain);
-            Item("\uE71A", "结束收听", () => _ = ToggleListening(), danger: true);
+            Item(Model.IsPaused ? "\uE768" : "\uE769", L.T(Model.IsPaused ? "继续收听" : "暂停收听"), () => Model.SetPaused(!Model.IsPaused));
+            Item("\uE71A", L.T("结束收听"), () => _ = ToggleListening(), danger: true);
         }
         else
         {
@@ -428,7 +427,7 @@ public partial class App : Application
     {
         if (tray == null) return;
         var live = Model.IsListening;
-        tray.Icon = Icons.Tray(live);
+        tray.Icon = Icons.Tray(live && !Model.IsPaused);
         UpdateTrayText();
         if (!live)
         {
@@ -441,7 +440,7 @@ public partial class App : Application
     private void UpdateTrayText()
     {
         if (tray == null) return;
-        tray.ToolTipText = Model.IsListening ? $"{Brand.Name} · 收听中（单击展开实时听记，右键结束收听）"
+        tray.ToolTipText = Model.IsListening ? L.F(Model.IsPaused ? "{0} · 已暂停" : "{0} · 收听中", Brand.Name)
             : Model.Settings.TrayClickStarts ? L.F("{0} · 单击开始收听", Brand.Name) : L.F("{0} · 单击显示主窗口", Brand.Name);
     }
 
@@ -508,7 +507,7 @@ public partial class App : Application
     {
         if (hintedHidden) return;
         hintedHidden = true;
-        ShowToast("实时听记已最小化，后台仍在收听。单击托盘图标可重新打开。");
+        ShowToast(L.T("实时面板已最小化，单击托盘图标可重新打开。"));
     }
 
     private void ShowToast(string message)

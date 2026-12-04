@@ -102,11 +102,16 @@ public partial class MainWindow : Window
     public void Refresh()
     {
         AppName.Text = Brand.Name;
-        UiText.Set(ListenBtn, "Content", () => model.IsListening ? L.T("● 收听中 · 点击结束") : L.T("开始收听"));
+        UiText.Set(ListenBtn, "Content", () => model.IsListening ? L.T("结束收听") : L.T("开始收听"));
         ListenBtn.Style = (Style)FindResource(model.IsListening ? "OnAirBtn" : "PrimaryBtn");
+        PauseBtn.Visibility = model.IsListening ? Visibility.Visible : Visibility.Collapsed;
+        UiText.Set(PauseBtn, "Content", () => model.IsPaused ? L.T("继续收听") : L.T("暂停收听"));
+        UiText.Set(TopLivePill, "Content", () => model.IsPaused ? L.T("已暂停 · 展开实时面板") : L.T("正在后台收听 · 点击展开实时面板"));
         TopLivePill.Visibility = model.IsListening ? Visibility.Visible : Visibility.Collapsed;
         RequestList();
     }
+
+    private void Pause_Click(object sender, RoutedEventArgs e) => model.SetPaused(!model.IsPaused);
 
     private void Min_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
     private void Max_Click(object sender, RoutedEventArgs e) => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;

@@ -68,8 +68,10 @@ public sealed class Session
     /// Names the AI read from the conversation, keyed by voice id; shown until the user says otherwise.
     public Dictionary<string, VoiceGuess>? VoiceGuesses { get; set; }
 
-    /// Times are stored in UTC: a live meeting is measured against UtcNow (against local Now it ran 8 h long in China).
-    [JsonIgnore] public TimeSpan Duration => (EndedAt ?? DateTime.UtcNow).ToUniversalTime() - StartedAt.ToUniversalTime();
+    /// Accepted audio time, excluding manual breaks; absent on legacy and imported sessions.
+    public double? RecordedSeconds { get; set; }
+    [JsonIgnore] public TimeSpan Duration => RecordedSeconds is { } t && double.IsFinite(t) && t >= 0 && t < TimeSpan.MaxValue.TotalSeconds
+        ? TimeSpan.FromSeconds(t) : (EndedAt ?? DateTime.UtcNow).ToUniversalTime() - StartedAt.ToUniversalTime();
 
     /// The user's own title, else the date and the name the notes gave the meeting, else "会议 11月1日 14:30".
     [JsonIgnore]
@@ -208,7 +210,7 @@ public sealed partial class SessionStore
     }
 
     /// `at`: when the meeting really ended, for one that ended by itself after a hang-up or silence.
-    public void End(DateTime? at = null)
+    public void End(DateTime? at = null, double? recordedSeconds = null)
     {
         string? id;
         lock (gate)
@@ -218,6 +220,7 @@ public sealed partial class SessionStore
             var s = id == null ? null : sessions.FirstOrDefault(x => x.Id == id);
             if (s == null) return;
             var now = DateTime.UtcNow;
+            s.RecordedSeconds = recordedSeconds;
             s.EndedAt = at is { } a ? new DateTime(Math.Min(now.Ticks, Math.Max(s.StartedAt.Ticks, a.ToUniversalTime().Ticks)), DateTimeKind.Utc) : now;
             if (s.Lines.Count == 0)
             {
@@ -285,7 +288,7 @@ public sealed partial class SessionStore
             return s == null ? null : new Session
             {
                 Id = s.Id, Title = s.Title, StartedAt = s.StartedAt, EndedAt = s.EndedAt, CreatedAt = s.CreatedAt, Lines = s.Lines.ToList(),
-                HasAudio = s.HasAudio, Notes = s.Notes, Renamed = s.Renamed, TemplateId = s.TemplateId,
+                RecordedSeconds = s.RecordedSeconds, HasAudio = s.HasAudio, Notes = s.Notes, Renamed = s.Renamed, TemplateId = s.TemplateId,
                 VoiceNames = s.VoiceNames == null ? null : new(s.VoiceNames),
                 VoiceGuesses = s.VoiceGuesses == null ? null : new(s.VoiceGuesses),
             };

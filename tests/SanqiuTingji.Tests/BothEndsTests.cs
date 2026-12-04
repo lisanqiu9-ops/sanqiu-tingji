@@ -16,6 +16,27 @@ public class BothEndsTests
         public void Fail(string m) => Failed?.Invoke(m);
     }
 
+    [Fact]
+    public void LateCallbacksFromARetiredDeviceNeverReachTheResumedRecording()
+    {
+        var first = new Fake();
+        var second = new Fake();
+        using var input = new DeviceBoundary(first, () => second);
+        var heard = new List<float>();
+        input.Samples += chunk => heard.AddRange(chunk);
+        input.Start();
+        first.Send([1]);
+        input.BeforePause();
+        first.Send([98]);
+        input.AfterPause();
+        first.Send([97]);
+        first.Send([96]); // more than one stale driver buffer
+        second.Send([2]);
+        input.Stop();
+        second.Send([95]);
+        Assert.Equal(new float[] { 1, 2 }, heard);
+    }
+
     // ── SteadySource: the PC's channel stays on the wall clock ──
 
     [Fact]
@@ -50,6 +71,28 @@ public class BothEndsTests
         Assert.Equal(3 * 16000, got.Count);
         Assert.Equal(0.5f, got[^1]);
         Assert.Equal(0f, got[3 * 16000 - 1600 - 1]);
+    }
+
+    [Fact]
+    public void ResumeAfterSleepingDoesNotBackfillThePrivateBreak()
+    {
+        var now = 0.0;
+        var inner = new Fake();
+        using var steady = new SteadySource(inner, () => now);
+        var count = 0;
+        steady.Samples += x => count += x.Length;
+        steady.Start();
+        now = 0.1;
+        inner.Send(new float[1600]);
+        steady.BeforePause();
+        now = 125;
+        steady.Tick();
+        inner.Send([99]);
+        Assert.Equal(1600, count);
+        steady.AfterPause();
+        now += 0.1;
+        inner.Send(new float[1600]);
+        Assert.Equal(3200, count);
     }
 
     [Fact]

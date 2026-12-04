@@ -64,6 +64,9 @@ public sealed class AppModel
     private Task? loading;
 
     public bool IsListening => Meeting?.IsListening == true;
+    public bool IsPaused => Meeting?.IsPaused == true;
+    public double ElapsedSeconds => Meeting?.ElapsedSeconds ?? 0;
+    public void SetPaused(bool paused) => Meeting?.SetPaused(paused);
     public string? LiveSessionId => Meeting?.SessionId;
     public string? CliGeneratingId { get; private set; }
     public string? CliGeneratingStatus { get; private set; }

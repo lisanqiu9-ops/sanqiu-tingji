@@ -163,14 +163,15 @@
 
                     <StackPanel x:Name="HeaderRight" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
                         <Button x:Name="StartBtn" Content="开始收听" Style="{StaticResource PrimaryBtn}" Height="28" FontSize="12" Padding="12,0" Visibility="Collapsed" Click="Start_Click"/>
+                        <Button x:Name="PauseBtn" Visibility="Collapsed" Style="{StaticResource Btn}" Height="28" FontSize="12" Padding="8,0" Margin="0,0,5,0" Click="Pause_Click"/>
                         <Button x:Name="StopBtn" Style="{StaticResource StopListeningBtn}" Click="Stop_Click" ToolTip="结束本次收听并保存记录">
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <Border Width="8" Height="8" CornerRadius="2" Background="#D92D20" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                <TextBlock Text="结束收听" VerticalAlignment="Center"/>
+                                <TextBlock Text="{local:Loc Key=结束收听}" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
                         <Button Style="{StaticResource HeaderIconBtn}" Margin="6,0,0,0"
-                                ToolTip="最小化（后台继续收听）" Click="Hide_Click" VerticalAlignment="Center">
+                                ToolTip="{local:Loc Key=最小化}" Click="Hide_Click" VerticalAlignment="Center">
                             <Canvas Width="10" Height="10">
                                 <Path Data="M1.2,5.5 L8.8,5.5" Stroke="#4B5568" StrokeThickness="1.5"
                                       StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>

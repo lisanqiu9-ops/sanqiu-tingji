@@ -7,6 +7,10 @@ namespace SanqiuTingji.Speech;
 /// `Fixes`: what the user's glossary corrected in the text.
 public sealed record Recognized(string Text, string Lang, string[]? Tokens = null, float[]? Times = null, IReadOnlyList<TermFix>? Fixes = null)
 {
+    // Not persisted. A meeting checks the actual tag and the text before glossary replacement;
+    // neither a guessed language nor a spelling fix may hide evidence of another language.
+    internal string? RecognizerTag { get; init; }
+    internal string? OriginalText { get; init; }
     private static readonly char[] Enders = ['。', '？', '！', '?', '!', '.'];
 
     /// Where each sentence ends, in seconds from the clip's start: half-way between a sentence-ending
@@ -72,20 +76,23 @@ public sealed class Recognizer : IDisposable
             stream.AcceptWaveform(SampleRate, samples);
             recognizer.Decode(stream);
             var r = stream.Result;
-            var text = r.Text.Trim();
+            var original = r.Text.Trim();
+            var text = original;
             IReadOnlyList<TermFix>? fixes = null;
             if (Fix != null && text.Length > 0)
             {
                 try { (text, fixes) = Fix(text); }
                 catch (Exception e) { Log.Debug($"glossary: fix failed {e.Message}"); }
             }
-            return new Recognized(text, Languages.FromRecognizer(LangTag(r), text), r.Tokens, r.Timestamps, fixes is { Count: > 0 } ? fixes : null);
+            var tag = LangTag(r);
+            return new Recognized(text, Languages.FromRecognizer(tag, text), r.Tokens, r.Timestamps, fixes is { Count: > 0 } ? fixes : null)
+            { RecognizerTag = tag, OriginalText = text == original ? null : original };
         }
     }
 
     /// The result's language tag ("<|zh|>"), on sherpa-onnx versions that report it.
     private static string? LangTag(OfflineRecognizerResult r) =>
-        r.GetType().GetProperty("Lang")?.GetValue(r) as string;
+        r.GetType().GetProperty("Lang")?.GetValue(r) as string ?? r.GetType().GetField("Lang")?.GetValue(r) as string;
 
     // A decode still running on a listening thread finishes first: freeing the model under it crashes.
     public void Dispose() { lock (gate) recognizer.Dispose(); }

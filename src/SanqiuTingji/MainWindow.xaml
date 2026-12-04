@@ -85,6 +85,9 @@
                     <Button x:Name="ListenBtn" Content="{local:Loc Key='开始收听'}" Style="{StaticResource PrimaryBtn}"
                             Padding="0,10" Margin="0,14,0,0" WindowChrome.IsHitTestVisibleInChrome="True" Click="Listen_Click"/>
 
+                    <Button x:Name="PauseBtn" Visibility="Collapsed" Style="{StaticResource Btn}" Margin="0,5,0,0"
+                            WindowChrome.IsHitTestVisibleInChrome="True" Click="Pause_Click"/>
+
                     <!-- Secondary Tools: Glass Tiles with refined 1.75px linear vector icons -->
                     <UniformGrid Columns="3" Margin="0,9,0,0">
                         <Button Style="{StaticResource Btn}" Padding="2,9,2,8" Margin="0,0,4,0" ToolTip="{local:Loc Key='导入本地录音、视频或视频链接'}" Click="ImportMedia_Click">
@@ -366,7 +369,7 @@
                                 <Border x:Name="p" Background="#2228CD41" BorderBrush="#5528CD41" BorderThickness="1" CornerRadius="13" Padding="11,4">
                                     <StackPanel Orientation="Horizontal">
                                         <Ellipse x:Name="TopLiveDot" Width="7" Height="7" Fill="#28CD41" VerticalAlignment="Center" Margin="0,0,7,0"/>
-                                        <TextBlock Text="正在后台收听 · 点击展开实时面板" FontSize="12" FontWeight="SemiBold" Foreground="#177A28" VerticalAlignment="Center"/>
+                                        <TextBlock Text="{TemplateBinding Content}" FontSize="12" FontWeight="SemiBold" Foreground="#177A28" VerticalAlignment="Center"/>
                                     </StackPanel>
                                 </Border>
                                 <ControlTemplate.Triggers>

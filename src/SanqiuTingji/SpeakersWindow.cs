@@ -19,9 +19,13 @@ public sealed class SpeakersWindow : Window
     private readonly TextBlock empty;
     private readonly List<GroupCard> cards = [];
     private bool closed;
+    private bool rebuildDeferred;
+    private int refreshQueued;
 
-    private sealed class GroupCard(int[] voices, string initialName, TextBox nameBox, FrameworkElement view, string searchText)
+    private sealed class GroupCard(SpeakerLabels.SpeakerGroup group, TextBlock badge, int[] voices, string initialName, TextBox nameBox, FrameworkElement view, string searchText)
     {
+        public SpeakerLabels.SpeakerGroup Group = group;
+        public TextBlock Badge = badge;
         public int[] Voices = voices;
         public string Saved = initialName;
         public TextBox NameBox = nameBox;
@@ -88,6 +92,7 @@ public sealed class SpeakersWindow : Window
         };
 
         RefreshSpeakers();
+        list.LostMouseCapture += (_, _) => { if (rebuildDeferred) StoreChanged(); };
         model.Store.Changed += StoreChanged;
         PropertyChangedEventManager.AddHandler(L.Instance, LanguageChanged, "Item[]");
         Closing += (_, _) => CommitAllPending();
@@ -95,8 +100,17 @@ public sealed class SpeakersWindow : Window
         KeyDown += (_, e) => { if (e.Key == Key.Escape) Close(); };
     }
 
-    private void StoreChanged() => Dispatcher.BeginInvoke(new Action(() => { if (!closed) RefreshSpeakers(); }));
-    private void LanguageChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e) => RefreshSpeakers();
+    private void StoreChanged()
+    {
+        if (System.Threading.Interlocked.Exchange(ref refreshQueued, 1) != 0) return;
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
+        {
+            System.Threading.Interlocked.Exchange(ref refreshQueued, 0);
+            RefreshSpeakers();
+        }));
+    }
+
+    private void LanguageChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e) => StoreChanged();
 
     private void CommitAllPending()
     {
@@ -107,8 +121,29 @@ public sealed class SpeakersWindow : Window
     {
         if (closed) return;
         var session = model.Store.Snapshot(SessionId) ?? new Session();
-        var rawCount = SpeakerLabels.VoiceNumbers(session.Lines).Count;
         var groups = SpeakerLabels.Groups(session);
+        if (list.Children.Count != 0 && groups.Count == cards.Count &&
+            groups.Select((g, i) => cards[i].Group.HasSameEditor(g)).All(same => same))
+        {
+            // Updating the live counters must not replace a focused TextBox or disrupt IME composition.
+            for (var i = 0; i < groups.Count; i++)
+            {
+                var card = cards[i];
+                var g = groups[i];
+                if (card.Group.LineCount != g.LineCount) card.Badge.Text = $"{g.LineCount} 句";
+                if (card.Group.Evidence != g.Evidence) card.NameBox.ToolTip = g.Evidence;
+                card.Group = g;
+            }
+            rebuildDeferred = false;
+            return;
+        }
+
+        // A new voice or regroup may change the whole list. Wait for the user to finish the
+        // current edit (or release a merge/split button); always read the newest snapshot then.
+        rebuildDeferred = cards.Any(c => c.NameBox.IsKeyboardFocusWithin) || list.IsMouseCaptureWithin;
+        if (rebuildDeferred) return;
+
+        var rawCount = groups.Sum(g => g.Members.Count);
         var namedNames = groups.Where(g => g.IsNamed).Select(g => g.DisplayName).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
         list.Children.Clear();
@@ -274,9 +309,13 @@ public sealed class SpeakersWindow : Window
         var voiceIds = group.Members.Select(m => m.Voice).ToArray();
         var searchBlob = string.Join(" ", group.DisplayName,
             string.Join(" ", group.Members.Select(m => $"发言人 {m.Number} 原声纹 {m.Number}")));
-        var card = new GroupCard(voiceIds, initialName, nameBox, border, searchBlob);
+        var card = new GroupCard(group, (TextBlock)countBadge.Child, voiceIds, initialName, nameBox, border, searchBlob);
 
-        nameBox.LostKeyboardFocus += (_, _) => SaveCard(card);
+        nameBox.LostKeyboardFocus += (_, _) =>
+        {
+            SaveCard(card);
+            if (rebuildDeferred) StoreChanged();
+        };
         nameBox.KeyDown += (_, e) =>
         {
             if (e.Key != Key.Enter) return;

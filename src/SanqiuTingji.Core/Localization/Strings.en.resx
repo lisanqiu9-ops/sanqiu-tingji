@@ -2317,4 +2317,37 @@ Choose another location, such as D:\Apps\SanqiuTingji.</value>
   <data name="新版本已就绪，点击查看更新内容" xml:space="preserve">
     <value>A new version is ready. Click to view what's new.</value>
   </data>
+  <data name="暂停" xml:space="preserve">
+    <value>Pause</value>
+  </data>
+  <data name="继续" xml:space="preserve">
+    <value>Resume</value>
+  </data>
+  <data name="已暂停" xml:space="preserve">
+    <value>Paused</value>
+  </data>
+  <data name="暂停收听" xml:space="preserve">
+    <value>Pause listening</value>
+  </data>
+  <data name="继续收听" xml:space="preserve">
+    <value>Resume listening</value>
+  </data>
+  <data name="结束收听" xml:space="preserve">
+    <value>End listening</value>
+  </data>
+  <data name="已暂停 · 展开实时面板" xml:space="preserve">
+    <value>Paused · Open live panel</value>
+  </data>
+  <data name="正在后台收听 · 点击展开实时面板" xml:space="preserve">
+    <value>Listening in background · Open live panel</value>
+  </data>
+  <data name="{0} · 已暂停" xml:space="preserve">
+    <value>{0} · Paused</value>
+  </data>
+  <data name="{0} · 收听中" xml:space="preserve">
+    <value>{0} · Listening</value>
+  </data>
+  <data name="实时面板已最小化，单击托盘图标可重新打开。" xml:space="preserve">
+    <value>Live panel minimized. Click the tray icon to reopen it.</value>
+  </data>
 </root>

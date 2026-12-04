@@ -43,6 +43,24 @@ public sealed class MeetingController
 
     public string? SessionId { get; private set; }
     public bool IsListening => SessionId != null;
+    private readonly object lifecycle = new();
+    private volatile bool paused;
+    public bool IsPaused => paused;
+    public double ElapsedSeconds => IsListening ? listen.ElapsedSeconds : 0;
+
+    public void SetPaused(bool value)
+    {
+        lock (lifecycle)
+        {
+            if (!IsListening || paused == value) return;
+            listen.SetPaused(value);
+            paused = value;
+            // A manual break is not evidence that the meeting ended. Restart the watch on resume.
+            endWatch = value ? null : new MeetingEndWatch(EndConfig(), DateTime.Now);
+            EndPending?.Invoke(null);
+            StateChanged?.Invoke();
+        }
+    }
     /// The language the other side spoke last (for speak-back's "auto" target).
     public string? TheirLanguage { get; private set; }
 
@@ -56,7 +74,6 @@ public sealed class MeetingController
     private readonly SpeakerNamer? namer;
     private readonly object gate = new();
 
-    private DateTime startedAt;
     /// Per channel: the line a following piece may join, how it ended.
     private readonly string?[] lastThemId = new string?[2];
     private readonly bool[] lastCut = new bool[2];
@@ -82,7 +99,7 @@ public sealed class MeetingController
     private bool draftInFlight;
     private string lastDraftSent = "";
     private DateTime lastDraftAt = DateTime.MinValue;
-    private MeetingEndWatch? endWatch;
+    private volatile MeetingEndWatch? endWatch;
     private Timer? endTimer;
 
     public MeetingController(AppSettings settings, SessionStore store, TranslationService translator, NotesEngine notes,
@@ -97,6 +114,8 @@ public sealed class MeetingController
         this.notes = notes;
         this.listen = listen;
         this.systemLanguages = systemLanguages;
+        listen.MeetingOriginalsOnly = true;
+        listen.RejectedOriginal += channel => { lock (gate) lastThemId[channel] = null; };
         listen.Partial += OnPartial;
         listen.Final += OnFinal;
         listen.Failed += m => Error?.Invoke(m);
@@ -115,12 +134,17 @@ public sealed class MeetingController
 
     public void Start(IAudioSource source)
     {
+        lock (lifecycle) StartCore(source);
+    }
+
+    private void StartCore(IAudioSource source)
+    {
         if (IsListening) return;
+        paused = false;
         var s = store.Begin();
         lock (gate)
         {
             SessionId = s.Id;
-            startedAt = s.StartedAt;
             Array.Clear(lastThemId);
             lastShownId = null;
             micLines.Clear();
@@ -134,21 +158,28 @@ public sealed class MeetingController
         notes.Begin(s.Id);
         listen.Start(source);
         endWatch = new MeetingEndWatch(EndConfig(), DateTime.Now);
-        endTimer = new Timer(_ => TickEnd(), null, 5000, 5000);
+        endTimer = new Timer(_ => { lock (lifecycle) { if (SessionId == s.Id && !paused) TickEnd(); } }, null, 5000, 5000);
         Log.Debug($"meeting: started {s.Id}");
         StateChanged?.Invoke();
     }
 
     public void Stop(DateTime? at = null)
     {
+        lock (lifecycle) StopCore(at);
+    }
+
+    private void StopCore(DateTime? at)
+    {
         if (!IsListening) return;
+        at ??= DateTime.UtcNow;
         endTimer?.Dispose();
         endTimer = null;
         endWatch = null;
         listen.Stop();
         var id = SessionId;
         lock (gate) SessionId = null;
-        store.End(at);
+        paused = false;
+        store.End(at, listen.ElapsedSeconds);
         var audio = StopRecording();
         if (id != null && store.Get(id) != null)
         {
@@ -158,7 +189,11 @@ public sealed class MeetingController
         }
         Log.Debug($"meeting: ended {id}");
         if (id != null && audio.Any(a => a != null))
-            _ = Task.Run(() => PostProcessRecording(id, audio));
+        {
+            // A new meeting may start before the background mix/check begins.
+            var mic = new HashSet<string>(micLines);
+            _ = Task.Run(() => PostProcessRecording(id, audio, mic));
+        }
         SubtitleChanged?.Invoke(new Subtitle("", "", false));
         StateChanged?.Invoke();
         EndPending?.Invoke(null);
@@ -235,7 +270,7 @@ public sealed class MeetingController
 
     /// Saves the compact playback M4A (when enabled), runs the after-meeting speaker check (when enabled),
     /// and cleans up the temporary raw PCM recordings afterwards.
-    private void PostProcessRecording(string id, string?[] paths)
+    private void PostProcessRecording(string id, string?[] paths, HashSet<string> mic)
     {
         var saved = false;
         try
@@ -243,7 +278,7 @@ public sealed class MeetingController
             if (settings.SaveMeetingAudio && store.Get(id) != null)
                 saved = MeetingAudioStore.SaveFromChannels(store, id, paths);
             if (Redo != null && settings.RedoSpeakers && settings.SpeakerVoices)
-                RedoSpeakers(id, paths);
+                RedoSpeakers(id, paths, mic);
         }
         finally
         {
@@ -255,10 +290,8 @@ public sealed class MeetingController
 
     /// Who said what, checked again over the whole meeting, each channel against its own
     /// recording (so my words are never re-heard as the video's).
-    private void RedoSpeakers(string id, string?[] paths)
+    private void RedoSpeakers(string id, string?[] paths, HashSet<string> mic)
     {
-        HashSet<string> mic;
-        lock (finalGate) mic = [.. micLines];
         RedoGate.Wait();
         var thread = Thread.CurrentThread;
         var priority = thread.Priority;
@@ -378,8 +411,17 @@ public sealed class MeetingController
     /// "继续记录": the end prompt was dismissed.
     public void KeepGoing()
     {
-        endWatch?.KeepGoing(DateTime.Now);
-        EndPending?.Invoke(null);
+        lock (lifecycle)
+        {
+            if (endWatch is { } w) lock (w) w.KeepGoing(DateTime.Now);
+            EndPending?.Invoke(null);
+        }
+    }
+
+    private void MarkHeard()
+    {
+        // The decoder can finish a queued line during a pause/stop; never block it on lifecycle.
+        if (endWatch is { } w) lock (w) w.Heard(DateTime.Now);
     }
 
     private void TickEnd()
@@ -387,17 +429,24 @@ public sealed class MeetingController
         var w = endWatch;
         var id = SessionId;
         if (w == null || id == null) return;
-        w.Settings = EndConfig();
+        var calls = MicUsers.InCall();
         var said = store.Get(id)?.Lines.Count > 0;
-        var before = w.Waiting;
-        var reason = w.Tick(DateTime.Now, MicUsers.InCall(), said);
+        MeetingEndWatch.Pending? before, after;
+        MeetingEndWatch.Reason? reason;
+        lock (w)
+        {
+            w.Settings = EndConfig();
+            before = w.Waiting;
+            reason = w.Tick(DateTime.Now, calls, said);
+            after = w.Waiting;
+        }
         if (reason != null)
         {
             Log.Debug($"meeting: ended by itself ({reason.GetType().Name})");
             Stop(reason is MeetingEndWatch.Reason.AppLeft ? DateTime.Now.AddSeconds(-30) : null);
             return;
         }
-        if (!Equals(before, w.Waiting)) EndPending?.Invoke(w.Waiting);
+        if (!Equals(before, after)) EndPending?.Invoke(after);
     }
 
     // MARK: Listening
@@ -410,10 +459,14 @@ public sealed class MeetingController
         {
             partial = shown = HeardText.Stitch(partial, text);
             partialLang = lang;
-            if (text.Length == 0) partialTranslation = partialTranslatedFrom = frozenSrc = frozenDst = "";
+            if (text.Length == 0)
+            {
+                partialTranslation = partialTranslatedFrom = frozenSrc = frozenDst = lastDraftSent = "";
+                partialEpoch++; // A pending translation must not revive a rejected or cleared draft.
+            }
             epoch = partialEpoch;
         }
-        if (text.Length > 0) endWatch?.Heard(DateTime.Now);
+        if (text.Length > 0) MarkHeard();
         Render();
         TranslateDraft(shown, lang, epoch);
     }
@@ -480,7 +533,7 @@ public sealed class MeetingController
     {
         var id = SessionId;
         if (id == null) return;
-        endWatch?.Heard(DateTime.Now);
+        MarkHeard();
         TheirLanguage = seg.Lang;
         var target = TargetFor(seg.Lang);
         // Two voices never share a line: hear whose this is first (tens of milliseconds). A line with
@@ -608,7 +661,9 @@ public sealed class MeetingController
                 foreach (var f in fixes)
                 {
                     if (!line.Src.Contains(f.From)) continue;
-                    line.Src = line.Src.Replace(f.From, f.To);
+                    var corrected = line.Src.Replace(f.From, f.To);
+                    if (!MeetingTranscript.Allows(corrected, line.SrcLang)) continue;
+                    line.Src = corrected;
                     line.Fixes = LineFix.Merge(line.Fixes, [f]);
                     changed = true;
                 }
@@ -710,14 +765,14 @@ public sealed class MeetingController
     public void AddMine(string src, string srcLang, string? dst, string dstLang)
     {
         var id = SessionId;
-        if (id == null) return;
+        if (id == null || IsPaused || !MeetingTranscript.Allows(src, srcLang)) return;
         var line = new TranscriptLine
         {
-            Id = Guid.NewGuid().ToString("N")[..12], T = Math.Round((DateTime.UtcNow - startedAt).TotalSeconds, 2),
+            Id = Guid.NewGuid().ToString("N")[..12], T = Math.Round(ElapsedSeconds, 2),
             Speaker = "me", Src = src, SrcLang = srcLang, Dst = dst, DstLang = dstLang,
         };
         store.Mutate(id, s => s.Lines.Add(line));
-        endWatch?.Heard(DateTime.Now);
+        MarkHeard();
         LineChanged?.Invoke(line.Id);
     }
 

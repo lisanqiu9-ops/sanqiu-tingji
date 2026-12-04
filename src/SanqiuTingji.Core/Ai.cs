@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -104,7 +105,15 @@ public sealed class AiClient
     /// "DeepSeek · deepseek-chat", for the UI.
     public string Describe => Current is { } p ? $"{p.Name} · {p.Model}" : "未设置";
 
-    public AiClient() => Refresh();
+    private readonly HttpClient http;
+
+    public AiClient() : this(Http) { }
+
+    internal AiClient(HttpClient http)
+    {
+        this.http = http;
+        Refresh();
+    }
 
     /// The service or its key changed: start over from "not checked".
     public void Refresh()
@@ -206,14 +215,10 @@ public sealed class AiClient
         var delay = 1.0;
         for (var attempt = 1; attempt <= attempts; attempt++)
         {
-            var queued = DateTime.Now;
-            await Acquire(priority, p.Info.Spacing, ct);
-            var started = DateTime.Now;
-            if (started - queued > TimeSpan.FromSeconds(5))
-                Log.Debug($"ai: {priority} waited {(started - queued).TotalSeconds:F0} s for a free slot ({Queued} still queued)");
+            var started = Stopwatch.GetTimestamp();
             try
             {
-                var root = await Post(p, "chat/completions", body, timeout ?? TimeSpan.FromSeconds(30), ct);
+                var root = await Post(p, "chat/completions", body, timeout ?? TimeSpan.FromSeconds(30), priority, ct);
                 var choice = root["choices"]?[0];
                 var text = choice?["message"]?["content"]?.GetValue<string>() ?? throw new AiException(AiFailure.Parse);
                 var finish = choice?["finish_reason"]?.GetValue<string>();
@@ -223,7 +228,7 @@ public sealed class AiClient
                     Log.Debug($"ai: {priority} search-style reply dropped");
                     throw new AiException(AiFailure.Hijacked);
                 }
-                Log.Debug($"ai: {p.Preset} {priority} ok {(int)(DateTime.Now - started).TotalMilliseconds} ms");
+                Log.Debug($"ai: {p.Preset} {priority} ok {(int)Stopwatch.GetElapsedTime(started).TotalMilliseconds} ms");
                 RateLimitedAt = null;
                 return trimmed;
             }
@@ -239,7 +244,6 @@ public sealed class AiClient
                 RateLimitedAt = DateTime.Now;
                 throw;
             }
-            finally { Release(); }
         }
         throw new AiException(AiFailure.RateLimited);
     }
@@ -257,9 +261,6 @@ public sealed class AiClient
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
     {
         if (Current is not { Info.HasMingVoices: true } p || AIKey.Read(p.Id) is not { } key) throw new AiException(AiFailure.NoKey);
-        await Acquire(Priority.Speak, p.Info.Spacing, ct);
-        try
-        {
         var body = new JsonObject
         {
             ["model"] = "Ming-3.0-tts-0.5B", ["input"] = text, ["voice"] = voice,
@@ -270,8 +271,9 @@ public sealed class AiClient
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         req.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromSeconds(20));
-        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+        using var flight = await Start(req, HttpCompletionOption.ResponseHeadersRead, Priority.Speak, p.Info.Spacing,
+            cts, TimeSpan.FromSeconds(20));
+        using var resp = await flight.Response;
         switch (resp.StatusCode)
         {
             case HttpStatusCode.OK: break;
@@ -290,33 +292,19 @@ public sealed class AiClient
             if (obj?["type"]?.GetValue<string>() == "speech.audio.done") break;
             if (obj?["audio"]?.GetValue<string>() is { } b64) yield return Convert.FromBase64String(b64);
         }
-        }
-        finally { Release(); }
     }
 
-    private async Task<JsonNode> Post(AiProvider p, string path, JsonObject body, TimeSpan timeout, CancellationToken ct = default)
+    private async Task<JsonNode> Post(AiProvider p, string path, JsonObject body, TimeSpan timeout,
+        Priority priority = Priority.Notes, CancellationToken ct = default)
     {
         using var req = new HttpRequestMessage(HttpMethod.Post, new Uri(BaseOf(p), path));
         if (AIKey.Read(p.Id) is { } key) req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         req.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(timeout);
-        HttpResponseMessage resp;
         try
         {
-            resp = await Http.SendAsync(req, cts.Token);
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            throw new AiException(AiFailure.Timeout);
-        }
-        catch (HttpRequestException e)
-        {
-            Log.Debug($"ai: network error {e.HttpRequestError}");
-            throw new AiException(AiFailure.Network);
-        }
-        using (resp)
-        {
+            using var flight = await Start(req, HttpCompletionOption.ResponseContentRead, priority, p.Info.Spacing, cts, timeout);
+            using var resp = await flight.Response;
             switch (resp.StatusCode)
             {
                 case HttpStatusCode.OK: break;
@@ -333,6 +321,15 @@ public sealed class AiClient
             try { return JsonNode.Parse(text) ?? throw new AiException(AiFailure.Parse); }
             catch (JsonException) { throw new AiException(AiFailure.Parse); }
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new AiException(AiFailure.Timeout);
+        }
+        catch (HttpRequestException e)
+        {
+            Log.Debug($"ai: network error {e.HttpRequestError}");
+            throw new AiException(AiFailure.Network);
+        }
     }
 
     // Start gate: request starts spaced as the platform allows, at most MaxInFlight out at once, the
@@ -340,12 +337,18 @@ public sealed class AiClient
     // once it queues them itself, out of our sight, and the ones at the back time out.
     public const int MaxInFlight = 3;
     private readonly object gate = new();
-    private DateTime lastStart = DateTime.MinValue;
-    private readonly List<(Priority P, long Seq, TaskCompletionSource Tcs)> waiting = [];
+    private readonly SortedSet<(Priority P, long Seq)> waiting = [];
+    private TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private long seq;
-    private bool pumping;
+    private long? lastHandoff;
+    private bool handingOff;
     private int inFlight;
-    private TimeSpan spacing = TimeSpan.FromSeconds(0.25);
+
+    private sealed class Flight(AiClient owner, Task<HttpResponseMessage> response) : IDisposable
+    {
+        public Task<HttpResponseMessage> Response => response;
+        public void Dispose() => owner.Release();
+    }
 
     /// Requests waiting for a free slot.
     public int Queued
@@ -353,68 +356,85 @@ public sealed class AiClient
         get { lock (gate) return waiting.Count; }
     }
 
-    private Task Acquire(Priority p, double seconds, CancellationToken ct)
+    private async Task<Flight> Start(HttpRequestMessage req, HttpCompletionOption option, Priority p, double seconds,
+        CancellationTokenSource cts, TimeSpan timeout)
     {
-        lock (gate)
+        var ct = cts.Token;
+        var spacing = TimeSpan.FromSeconds(seconds);
+        var queued = Stopwatch.GetTimestamp();
+        (Priority, long) entry;
+        lock (gate) waiting.Add(entry = (p, ++seq));
+        try
         {
-            spacing = TimeSpan.FromSeconds(seconds);
-            if (waiting.Count == 0 && HasRoom(p) && DateTime.Now - lastStart >= spacing)
+            while (true)
             {
-                lastStart = DateTime.Now;
-                inFlight++;
-                return Task.CompletedTask;
-            }
-            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var entry = (p, ++seq, tcs);
-            waiting.Add(entry);
-            Pump();
-            // Given up while waiting: leave the queue (a slot handed to it meanwhile goes back).
-            ct.Register(() =>
-            {
+                Task wake;
                 lock (gate)
                 {
-                    if (waiting.Remove(entry)) tcs.TrySetCanceled(ct);
+                    ct.ThrowIfCancellationRequested();
+                    // Speak-back has an extra slot so it need not wait for slow notes to finish.
+                    if (!handingOff && waiting.Min == entry && inFlight < MaxInFlight + (p == Priority.Speak ? 1 : 0))
+                    {
+                        var remaining = lastHandoff is long last ? spacing - Stopwatch.GetElapsedTime(last) : TimeSpan.Zero;
+                        if (remaining <= TimeSpan.Zero)
+                        {
+                            waiting.Remove(entry);
+                            handingOff = true;
+                            inFlight++;
+                            break;
+                        }
+                        wake = Task.Delay(Math.Max(1, (int)Math.Ceiling(remaining.TotalMilliseconds)), ct);
+                    }
+                    else wake = changed.Task.WaitAsync(ct);
                 }
-            });
-            return tcs.Task;
+                await wake.ConfigureAwait(false); // A wake-up is not permission; recheck time, priority and capacity.
+            }
         }
-    }
-
-    /// Speak-back (someone waiting to talk) gets one slot more than the rest, so it never waits
-    /// behind a notes update that can take a minute and a half.
-    private bool HasRoom(Priority p) => inFlight < MaxInFlight + (p == Priority.Speak ? 1 : 0);
-
-    private (Priority P, long Seq, TaskCompletionSource Tcs) Next() => waiting.OrderBy(w => w.P).ThenBy(w => w.Seq).First();
-
-    /// A request is done (answered, failed or given up): its slot goes to the next one waiting.
-    private void Release()
-    {
-        lock (gate)
+        catch
         {
-            inFlight = Math.Max(0, inFlight - 1);
-            Pump();
+            lock (gate) { waiting.Remove(entry); SignalWaiters(); }
+            throw;
         }
-    }
 
-    private void Pump()
-    {
-        if (pumping || waiting.Count == 0 || !HasRoom(Next().P)) return;
-        pumping = true;
-        var wait = spacing - (DateTime.Now - lastStart);
-        if (wait < TimeSpan.Zero) wait = TimeSpan.Zero;
-        _ = Task.Delay(wait).ContinueWith(_ =>
+        var sending = false;
+        try
         {
+            var waited = Stopwatch.GetElapsedTime(queued);
+            if (waited > TimeSpan.FromSeconds(5))
+                Log.Debug($"ai: {p} waited {waited.TotalSeconds:F0} s for a free slot ({Queued} still queued)");
+            ct.ThrowIfCancellationRequested();
+            cts.CancelAfter(timeout); // Queue time is not part of the network timeout.
+            sending = true;
+            return new Flight(this, http.SendAsync(req, option, ct));
+        }
+        catch
+        {
+            Release(); // No Flight to return this slot on a synchronous failure.
+            throw;
+        }
+        finally
+        {
+            // Never hand out another start while the first caller is paused on its way into SendAsync.
+            // Only the synchronous transport handoff is exclusive, not the response wait.
             lock (gate)
             {
-                pumping = false;
-                if (waiting.Count == 0 || !HasRoom(Next().P)) return;
-                var next = Next();
-                waiting.Remove(next);
-                lastStart = DateTime.Now;
-                inFlight++;
-                next.Tcs.TrySetResult();
-                Pump();
+                if (sending) lastHandoff = Stopwatch.GetTimestamp();
+                handingOff = false;
+                SignalWaiters();
             }
-        });
+        }
+    }
+
+    private void Release()
+    {
+        lock (gate) { inFlight--; SignalWaiters(); }
+    }
+
+    // Called under gate; asynchronous continuations keep transport calls outside the lock.
+    private void SignalWaiters()
+    {
+        var previous = changed;
+        changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        previous.TrySetResult();
     }
 }

@@ -2317,4 +2317,37 @@
   <data name="新版本已就绪，点击查看更新内容" xml:space="preserve">
     <value>新版本已就绪，点击查看更新内容</value>
   </data>
+  <data name="暂停" xml:space="preserve">
+    <value>暂停</value>
+  </data>
+  <data name="继续" xml:space="preserve">
+    <value>继续</value>
+  </data>
+  <data name="已暂停" xml:space="preserve">
+    <value>已暂停</value>
+  </data>
+  <data name="暂停收听" xml:space="preserve">
+    <value>暂停收听</value>
+  </data>
+  <data name="继续收听" xml:space="preserve">
+    <value>继续收听</value>
+  </data>
+  <data name="结束收听" xml:space="preserve">
+    <value>结束收听</value>
+  </data>
+  <data name="已暂停 · 展开实时面板" xml:space="preserve">
+    <value>已暂停 · 展开实时面板</value>
+  </data>
+  <data name="正在后台收听 · 点击展开实时面板" xml:space="preserve">
+    <value>正在后台收听 · 点击展开实时面板</value>
+  </data>
+  <data name="{0} · 已暂停" xml:space="preserve">
+    <value>{0} · 已暂停</value>
+  </data>
+  <data name="{0} · 收听中" xml:space="preserve">
+    <value>{0} · 收听中</value>
+  </data>
+  <data name="实时面板已最小化，单击托盘图标可重新打开。" xml:space="preserve">
+    <value>实时面板已最小化，单击托盘图标可重新打开。</value>
+  </data>
 </root>

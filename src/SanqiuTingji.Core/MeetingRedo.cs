@@ -103,7 +103,10 @@ public static class MeetingRedo
             var clip = Slice(start, end);
             IReadOnlyList<int> cuts = [];
             if (clip.Length >= 2 * TurnFinder.MinSentence * Rate && voices.Known >= 2)
-                cuts = finder.Points(clip, recognize(clip).SentenceEnds());
+            {
+                var whole = recognize(clip);
+                if (MeetingTranscript.Allows(whole)) cuts = finder.Points(clip, whole.SentenceEnds());
+            }
             if (cuts.Count == 0)
             {
                 parts[l.Id] = [(start, end, l.Src, l.SrcLang, Who(prints[l.Id]))];
@@ -117,8 +120,10 @@ public static class MeetingRedo
             {
                 var piece = clip[edges[k]..edges[k + 1]];
                 var r = recognize(piece);
-                var text = HeardText.Clean(r.Text);
-                if (!text.Any(char.IsLetter)) continue;
+                // A partial split changes what the speaker is quoted as saying. Keep the accepted
+                // live line intact unless the entire replacement is admissible.
+                if (!MeetingTranscript.Allows(r)) { list.Clear(); break; }
+                var text = r.Text.Trim();
                 list.Add((start + edges[k] / (double)Rate, start + edges[k + 1] / (double)Rate, text, r.Lang, Who(embed(piece))));
             }
             parts[l.Id] = list.Count > 0 ? list : [(start, end, l.Src, l.SrcLang, Who(prints[l.Id]))];

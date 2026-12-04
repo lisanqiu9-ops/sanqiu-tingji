@@ -554,7 +554,12 @@ public static class SpeakerLabels
         int ColorNumber,
         IReadOnlyList<(int Voice, int Number)> Members,
         int LineCount,
-        string? Evidence);
+        string? Evidence)
+    {
+        // Line counts and AI evidence can change on every recording update; neither changes the editor's identity.
+        public bool HasSameEditor(SpeakerGroup other) => DisplayName == other.DisplayName && IsNamed == other.IsNamed
+            && ColorNumber == other.ColorNumber && Members.SequenceEqual(other.Members);
+    }
 
     /// Groups displayed speakers by identical non-empty names (case-insensitive, trimmed).
     /// Unnamed speakers remain separate so nothing is merged accidentally.

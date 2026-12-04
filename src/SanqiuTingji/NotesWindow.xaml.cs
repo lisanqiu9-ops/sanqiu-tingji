@@ -15,7 +15,6 @@ public partial class NotesWindow : Window
     private readonly ObservableCollection<LineVM> lines = [];
     private readonly DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
     private string? sessionId;
-    private DateTime startedAt;
     private MeetingEndWatch.Pending? pending;
     private bool placed;
 
@@ -51,9 +50,21 @@ public partial class NotesWindow : Window
 
     private void RenderTranslate()
     {
+        RenderListening();
         TranslateSwitch.IsChecked = model.Settings.TranslationOn;
         OnLine("");
     }
+
+    private void RenderListening()
+    {
+        PauseBtn.Visibility = model.IsListening ? Visibility.Visible : Visibility.Collapsed;
+        if (!model.IsListening) return;
+        UiText.Set(PauseBtn, "Content", () => model.IsPaused ? L.T("继续") : L.T("暂停"));
+        ApplyPill(model.IsPaused ? PillState.Idle : PillState.Listening, model.IsPaused ? "已暂停" : "收听中", TranscriptExport.Clock(model.ElapsedSeconds));
+        if (model.IsPaused) LivePanel.Visibility = Visibility.Collapsed;
+    }
+
+    private void Pause_Click(object sender, RoutedEventArgs e) => model.SetPaused(!model.IsPaused);
 
     private void Translate_Click(object sender, RoutedEventArgs e) => model.SetTranslation(TranslateSwitch.IsChecked == true);
 
@@ -157,13 +168,12 @@ public partial class NotesWindow : Window
         if (model.LiveSessionId != sessionId)
         {
             sessionId = model.LiveSessionId;
-            startedAt = DateTime.Now;
             lines.Clear();
             UpdateLineCount();
             LivePanel.Visibility = Visibility.Collapsed;
             EndBanner.Visibility = Visibility.Collapsed;
         }
-        ApplyPill(PillState.Listening, "收听中", TranscriptExport.Clock((DateTime.Now - startedAt).TotalSeconds));
+        RenderListening();
         StopBtn.Visibility = Visibility.Visible;
         clock.Start();
         var wasVisible = IsVisible;
@@ -215,7 +225,7 @@ public partial class NotesWindow : Window
 
     private void ApplyPill(PillState state, string text, string? clockValue)
     {
-        StateText.Text = text;
+        UiText.Set(StateText, "Text", () => L.T(text));
         switch (state)
         {
             case PillState.Listening:
@@ -269,7 +279,7 @@ public partial class NotesWindow : Window
 
     private void Tick()
     {
-        ClockText.Text = TranscriptExport.Clock((DateTime.Now - startedAt).TotalSeconds);
+        ClockText.Text = TranscriptExport.Clock(model.ElapsedSeconds);
         if (pending != null)
         {
             var left = Math.Max(0, (int)(pending.Deadline - DateTime.Now).TotalSeconds);
@@ -317,7 +327,7 @@ public partial class NotesWindow : Window
 
     private void OnSubtitle(MeetingController.Subtitle s)
     {
-        if (!IsVisible) return;
+        if (!IsVisible || model.IsPaused) return;
         if (s.Live)
         {
             var atBottom = LinesScroll.VerticalOffset >= LinesScroll.ScrollableHeight - 30;

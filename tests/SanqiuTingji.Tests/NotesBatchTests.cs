@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using SanqiuTingji;
 
 namespace SanqiuTingji.Tests;
@@ -230,11 +232,24 @@ public sealed class NotesBatchIntegrationTests : IDisposable
     private readonly AiClient client;
     private readonly List<string> prompts = [];
     private Func<string, string> reply = _ => "{\"summary\":\"Meeting summary\"}";
-    private readonly List<DateTime> starts = [];
+    private sealed class RecordingHandler() : DelegatingHandler(new HttpClientHandler())
+    {
+        public ConcurrentQueue<long> Starts { get; } = new();
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Starts.Enqueue(Stopwatch.GetTimestamp());
+            return base.SendAsync(request, ct);
+        }
+    }
+
+    private readonly RecordingHandler recorder = new();
+    private readonly HttpClient http;
     private readonly List<int> tokenLimits = [];
     private int active;
     private int peak;
-    private int responseDelay;
+    private TaskCompletionSource? firstPair;
+    private bool pairTimedOut;
     private const string Good = "{\"summary\":\"Meeting summary\",\"todos\":[{\"text\":\"Deliver report\",\"evidence\":[\"L2\"]}]}";
 
     public NotesBatchIntegrationTests()
@@ -248,7 +263,8 @@ public sealed class NotesBatchIntegrationTests : IDisposable
         listener.Start();
         var provider = new AiProvider { Preset = "custom", BaseUrl = $"http://localhost:{port}/v1", Model = "test" };
         AIKey.Save(provider.Id, "test-key");
-        client = new AiClient { Provider = () => provider };
+        http = new HttpClient(recorder) { Timeout = Timeout.InfiniteTimeSpan };
+        client = new AiClient(http) { Provider = () => provider };
         client.Refresh();
         _ = Serve();
     }
@@ -268,14 +284,22 @@ public sealed class NotesBatchIntegrationTests : IDisposable
         var body = System.Text.Json.Nodes.JsonNode.Parse(await new StreamReader(context.Request.InputStream).ReadToEndAsync())!;
         var prompt = body["messages"]![0]!["content"]!.GetValue<string>();
         var current = Interlocked.Increment(ref active);
+        bool first;
         lock (prompts)
         {
+            first = prompts.Count == 0;
             prompts.Add(prompt);
-            starts.Add(DateTime.UtcNow);
             tokenLimits.Add(body["max_tokens"]!.GetValue<int>());
             peak = Math.Max(peak, current);
+            if (current >= 2) firstPair?.TrySetResult();
         }
-        await Task.Delay(responseDelay);
+        // Hold only the first response until another request is active. A serialized client
+        // must finish with a useful failure, not leave the test waiting for an impossible pair.
+        if (first && firstPair is { } pair)
+        {
+            try { await pair.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
+            catch (TimeoutException) { pairTimedOut = true; }
+        }
         var content = reply(prompt);
         var response = System.Text.Json.JsonSerializer.Serialize(new
         {
@@ -290,6 +314,7 @@ public sealed class NotesBatchIntegrationTests : IDisposable
 
     public void Dispose()
     {
+        http.Dispose();
         listener.Stop();
         Paths.Roaming = roaming;
         // SessionStore's delayed writer may still be draining, keep its temporary folder isolated.
@@ -302,14 +327,20 @@ public sealed class NotesBatchIntegrationTests : IDisposable
         var session = store.Begin();
         session.Lines = [new() { Id = "a", Src = new string('中', 80000) }];
         var engine = new NotesEngine(client, store) { Language = () => "English" };
-        responseDelay = 600;
+        firstPair = new(TaskCreationOptions.RunContinuationsAsynchronously);
         reply = _ => Good;
         await engine.Update(session.Id, true);
-        Assert.Equal(NotesEngine.State.Idle, engine.Status);
-        Assert.Equal(2, peak);
-        Assert.True(starts.Count >= 5);
-        for (var i = 1; i < starts.Count; i++)
-            Assert.True((starts[i] - starts[i - 1]).TotalMilliseconds >= 180);
+        var starts = recorder.Starts.ToArray();
+        var minimum = TimeSpan.FromSeconds(client.Current!.Info.Spacing);
+        var gaps = starts.Zip(starts.Skip(1), (a, b) => Stopwatch.GetElapsedTime(a, b)).ToArray();
+        var details = $"status={engine.Status}, sends={starts.Length}, received={prompts.Count}, peak={peak}, " +
+            $"first pair timed out={pairTimedOut}, custom minimum={minimum.TotalMilliseconds:F3} ms, " +
+            $"send gaps (ms)=[{string.Join(", ", gaps.Select(g => g.TotalMilliseconds.ToString("F3")))}]";
+        Assert.True(engine.Status == NotesEngine.State.Idle, details);
+        Assert.True(!pairTimedOut && peak == 2, details);
+        Assert.True(starts.Length >= 5 && starts.Length == prompts.Count, details);
+        for (var i = 0; i < gaps.Length; i++)
+            Assert.True(gaps[i] >= minimum, $"Send #{i + 1} → #{i + 2} too close: {details}");
         // Every part has room for its whole reply: at 2000 tokens a 4500-character Chinese reply was
         // cut off mid-JSON and every part failed (issue #4). The prompt still asks for 4500 characters.
         Assert.All(tokenLimits, n => Assert.Equal(6000, n));

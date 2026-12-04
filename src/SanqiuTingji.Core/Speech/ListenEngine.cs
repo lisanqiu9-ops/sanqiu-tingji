@@ -1,5 +1,4 @@
 using SanqiuTingji.Localization;
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using SanqiuTingji.Audio;
 using SherpaOnnx;
@@ -26,6 +25,9 @@ public sealed class ListenEngine : IDisposable
     public event Action<string, string>? Partial;   // text, lang ("" clears)
     public event Action<HeardSegment>? Final;
     public event Action<string>? Failed;
+    // Imports share the engine, but do not inherit the meeting's source-language policy.
+    internal bool MeetingOriginalsOnly { get; set; }
+    internal event Action<int>? RejectedOriginal;
     /// Every chunk heard, 16 kHz mono, per channel, on that channel's thread (for keeping the recording).
     public event Action<int, float[]>? Audio;
 
@@ -37,6 +39,21 @@ public sealed class ListenEngine : IDisposable
     public Func<float[], Recognized, IReadOnlyList<int>>? Turns { get; set; }
     /// Seconds of audio processed since Start (the first channel's clock).
     public double FedSeconds => channels.Count == 0 ? 0 : Interlocked.Read(ref channels[0].Fed) / (double)Recognizer.SampleRate;
+
+    /// Seconds accepted for playback: the longer channel determines mixed track length.
+    public double ElapsedSeconds => channels.Count == 0 ? 0 : channels.Max(c => c.Queue.Samples) / (double)Recognizer.SampleRate;
+    public void SetPaused(bool paused)
+    {
+        if (paused)
+        {
+            foreach (var c in channels) c.Queue.SetPaused(true);
+            foreach (var c in channels) c.Source.BeforePause();
+            return;
+        }
+        var commonSample = channels.Count == 0 ? 0 : channels.Max(c => c.Queue.Samples);
+        foreach (var c in channels) c.Source.AfterPause();
+        foreach (var c in channels) c.Queue.SetPaused(false, commonSample);
+    }
 
     private const float MaxSpeech = 12f;
     private static readonly TimeSpan PartialEvery = TimeSpan.FromMilliseconds(600);
@@ -60,8 +77,9 @@ public sealed class ListenEngine : IDisposable
     private sealed class Channel(int index, IAudioSource source)
     {
         public readonly int Index = index;
-        public readonly IAudioSource Source = source;
-        public readonly BlockingCollection<float[]> Queue = new(new ConcurrentQueue<float[]>(), 2000);
+        public readonly IAudioSource Source = DeviceBoundary.Wrap(source);
+        public readonly RecordingInput Queue = new();
+        public bool NewStretch;
         /// The last 30 s heard, as a ring; the microphone channel reads the PC's to tell its echo.
         public readonly float[] History = new float[HistorySeconds * Recognizer.SampleRate];
         public long Fed;
@@ -113,7 +131,7 @@ public sealed class ListenEngine : IDisposable
             {
                 // While I hold the interpreting key my words become a 我 line of their own.
                 if (mute?.Invoke() == true) samples = new float[samples.Length];
-                Feed(c, samples);
+                c.Queue.Feed(samples, c.Source.CanWait);
             };
             c.Source.Samples += c.Feed;
             c.Source.Failed += OnFailed;
@@ -132,43 +150,29 @@ public sealed class ListenEngine : IDisposable
 
     private void OnFailed(string message) => Failed?.Invoke(message);
 
-    private void Feed(Channel c, float[] samples)
-    {
-        var q = c.Queue;
-        if (q.IsAddingCompleted) return;
-        // A stalled decoder must never back up live audio: drop rather than block. A file read
-        // faster than real time waits instead, so tests hear all of it.
-        if (c.Source.CanWait)
-        {
-            try { q.Add(samples, cancellation.Token); }
-            catch (InvalidOperationException) { }
-            catch (OperationCanceledException) { }
-        }
-        else
-        {
-            try { if (!q.TryAdd(samples)) Debug.WriteLine("listen: queue full, dropped audio"); }
-            catch (InvalidOperationException) { }
-        }
-    }
-
     public void Stop()
     {
         if (!IsRunning) return;
         IsRunning = false;
+        // Close both inputs at the stop boundary, before a slow device teardown on either channel.
+        CompleteInput();
         foreach (var c in channels)
         {
             if (c.Feed != null) c.Source.Samples -= c.Feed;
             c.Source.Failed -= OnFailed;
-            c.Source.Dispose();
-            c.Queue.CompleteAdding();
+            try { c.Source.Dispose(); }
+            catch (Exception e) { Log.Debug($"listen: channel {c.Index} close failed {e.GetType().Name}"); }
         }
         // Each channel finishes its last sentence; the recognizer must outlive them.
-        foreach (var c in channels) c.Worker?.Join(10000);
+        foreach (var c in channels) c.Worker?.Join();
     }
 
     /// Text kept and text heard after it: a space between them unless they are written without one.
     private static string Glue(string kept, string next) =>
         kept.Length > 0 && kept[^1] < 128 && next.Length > 0 && !char.IsWhiteSpace(next[0]) ? kept + " " + next : kept + next;
+
+    // Meeting originals keep punctuation as heard (including leading minus signs and decimals).
+    private string DisplayText(string text) => MeetingOriginalsOnly ? text.Trim() : HeardText.Clean(text);
 
     private static bool ClauseEnd(char ch) => ch is '。' or '？' or '！' or '，' or '、' or '；' or '?' or '!' or '.' or ',' or ';';
     private static bool SentenceEnd(char ch) => ch is '。' or '？' or '！' or '?' or '!' or '.';
@@ -269,7 +273,7 @@ public sealed class ListenEngine : IDisposable
 
         var rate = Recognizer.SampleRate;
         var history = c.History;
-        long fed = 0;
+        long fed = 0, epochStart = 0;
         long speechStart = -1;
         // Silero's own 12 s limit does not hold when there is never a pause (a reverberant room, a
         // video over music): a stretch running past it is handed on here, and what the VAD later
@@ -286,11 +290,52 @@ public sealed class ListenEngine : IDisposable
         var kept = "";
         Recognized? lastHeard = null;
         long lastFrom = 0;
+        long rejectedStretch = -1;
+
+        void FlushTail()
+        {
+            var fallbackStart = vad.IsSpeechDetected() && runStart >= 0 ? Math.Max(consumed, runStart) : -1;
+            var gotTail = false;
+            vad.Flush();
+            while (!vad.IsEmpty())
+            {
+                var seg = vad.Front();
+                var samples = seg.Samples;
+                long start = epochStart + seg.Start;
+                vad.Pop();
+                // A forced cut may already have committed the first part of this VAD segment.
+                var skip = (int)Math.Clamp(consumed - start, 0, samples.Length);
+                var end = (int)Math.Clamp(fed - start, 0, samples.Length);
+                if (end <= skip) continue;
+                Finish(c, samples[skip..end], start + skip, false);
+                gotTail = true;
+            }
+            // A short detected utterance right at the boundary may never be emitted by Flush.
+            // Decode only uncommitted captured audio, with the same language and echo checks.
+            if (!gotTail && fallbackStart >= 0 && fed - fallbackStart >= rate / 10)
+                Finish(c, Slice(history, fallbackStart, fed), fallbackStart, false);
+        }
 
         try
         {
-            foreach (var chunk in c.Queue.GetConsumingEnumerable(token))
+            foreach (var chunk in c.Queue.Read(token))
             {
+                if (chunk == null)
+                {
+                    FlushTail();
+                    // A fresh VAD restarts its sample clock; subsequent offsets stay on the mixed track.
+                    var next = new VoiceActivityDetector(config, 60);
+                    vad.Dispose();
+                    vad = next;
+                    epochStart = consumed = fed;
+                    runStart = speechStart = keptTo = rejectedStretch = -1;
+                    kept = lastPartialText = "";
+                    lastHeard = null;
+                    partialShown = false;
+                    c.NewStretch = true;
+                    SetPartial(c, "", "");
+                    continue;
+                }
                 Audio?.Invoke(c.Index, chunk);
                 for (var i = 0; i < chunk.Length; i++) history[(fed + i) % history.Length] = chunk[i];
                 fed += chunk.Length;
@@ -301,7 +346,7 @@ public sealed class ListenEngine : IDisposable
                 {
                     var seg = vad.Front();
                     var samples = seg.Samples;
-                    long start = seg.Start;
+                    long start = epochStart + seg.Start;
                     vad.Pop();
                     if (start + samples.Length <= consumed + rate / 5) continue;
                     if (start < consumed)
@@ -341,13 +386,13 @@ public sealed class ListenEngine : IDisposable
                 if (!offline && vad.IsSpeechDetected())
                 {
                     // Silero needs ~0.3 s of speech to say so: start the live line a little earlier.
-                    if (speechStart < 0) speechStart = Math.Max(0, fed - (long)(0.6 * rate));
+                    if (speechStart < 0) speechStart = Math.Max(consumed, fed - (long)(0.6 * rate));
                     // Both ends talking at once share the recognizer: refresh half as often.
                     var every = channels.Count > 1 && channels.Any(o => o != c && o.Partial.Length > 0) ? PartialEvery * 2 : PartialEvery;
                     // The microphone hearing only the PC's words from the speakers: its live line is
                     // never shown, so it looks again seldom and leaves the recognizer to the PC's.
                     if (c.Index == 1 && c.Partial.Length > 0 && EchoCheck.IsEcho(c.Partial, pcSaid)) every = PartialEvery * 5;
-                    if (lastPartial.Elapsed >= every && fed - speechStart >= rate / 2)
+                    if (speechStart != rejectedStretch && lastPartial.Elapsed >= every && fed - speechStart >= rate / 2)
                     {
                         lastPartial.Restart();
                         var from = Math.Max(speechStart, keptTo);
@@ -357,7 +402,7 @@ public sealed class ListenEngine : IDisposable
                             && KeepUpTo(lastHeard, (fed - 2 * rate - lastFrom) / (double)rate) is { } keep
                             && lastFrom + (long)(keep.Seconds * rate) > from)
                         {
-                            kept = HeardText.Clean(Glue(kept, lastHeard.Text[..keep.Chars]));
+                            kept = DisplayText(Glue(kept, lastHeard.Text[..keep.Chars]));
                             keptTo = from = lastFrom + (long)(keep.Seconds * rate);
                         }
                         // No clause end to move to: slide as before.
@@ -368,9 +413,21 @@ public sealed class ListenEngine : IDisposable
                         }
                         var slice = Slice(history, from, fed);
                         var r = recognizer.Recognize(slice);
+                        // Do not freeze a prefix or slide past a rejected utterance and show its tail.
+                        // The final decode independently checks the whole stretch of audio.
+                        if (MeetingOriginalsOnly && (r.Text.Length > 0 || r.OriginalText is { Length: > 0 }) && !MeetingTranscript.Allows(r))
+                        {
+                            rejectedStretch = speechStart;
+                            lastHeard = null;
+                            kept = lastPartialText = "";
+                            keptTo = -1;
+                            partialShown = false;
+                            SetPartial(c, "", "");
+                            continue;
+                        }
                         lastHeard = r;
                         lastFrom = from;
-                        var text = HeardText.Clean(Glue(kept, r.Text));
+                        var text = DisplayText(Glue(kept, r.Text));
                         // Long enough: the line ends at its last sentence (else clause) end heard half a
                         // second ago or more, and goes to the transcript; the live line keeps what follows.
                         var heardFor = (fed - rate / 2 - from) / (double)rate;
@@ -384,7 +441,7 @@ public sealed class ListenEngine : IDisposable
                         if (ending is { } end && from + (long)(end.Seconds * rate) - speechStart >= rate)
                         {
                             var cutAt = from + (long)(end.Seconds * rate);
-                            var rest = HeardText.Clean(r.Text[end.Chars..]);
+                            var rest = DisplayText(r.Text[end.Chars..]);
                             Finish(c, Slice(history, speechStart, cutAt), speechStart, cut: !sentence);
                             consumed = Math.Max(consumed, cutAt);
                             runStart = speechStart = cutAt;
@@ -410,15 +467,7 @@ public sealed class ListenEngine : IDisposable
                 }
             }
             // Listening stopped: whatever was being said still counts.
-            vad.Flush();
-            while (!vad.IsEmpty())
-            {
-                var seg = vad.Front();
-                var samples = seg.Samples;
-                var start = seg.Start;
-                vad.Pop();
-                Finish(c, samples, start, false);
-            }
+            FlushTail();
         }
         catch (OperationCanceledException) { }
         catch (Exception e)
@@ -470,6 +519,12 @@ public sealed class ListenEngine : IDisposable
         var rate = Recognizer.SampleRate;
         var watch = Stopwatch.StartNew();
         var whole = recognizer.Recognize(samples);
+        if (MeetingOriginalsOnly && !MeetingTranscript.Allows(whole))
+        {
+            RejectedOriginal?.Invoke(c.Index);
+            SetPartial(c, "", "");
+            return false;
+        }
         IReadOnlyList<int> points = [];
         if (Turns != null && samples.Length >= 2 * TurnFinder.MinSentence * rate)
         {
@@ -485,12 +540,16 @@ public sealed class ListenEngine : IDisposable
             var piece = points.Count == 0 ? samples : samples[edges[k]..edges[k + 1]];
             // One part: the whole decode serves; parts are decoded on their own.
             var r = points.Count == 0 ? whole : recognizer.Recognize(piece);
-            var text = HeardText.Clean(r.Text);
+            var text = DisplayText(r.Text);
             var last = k + 2 == edges.Count;
             Log.Debug($"listen: final [{c.Index}] {piece.Length / (double)rate:F1} s audio, {text.Length} chars, {r.Lang}" +
                       (points.Count > 0 ? $", part {k + 1}/{edges.Count - 1} (speaker changed)" : "") +
                       $", {watch.ElapsedMilliseconds} ms{(cut && last ? " (cut)" : "")}");
-            if (!text.Any(char.IsLetter)) continue;
+            if (MeetingOriginalsOnly ? !MeetingTranscript.Allows(r) : !text.Any(char.IsLetter))
+            {
+                if (MeetingOriginalsOnly) { RejectedOriginal?.Invoke(c.Index); SetPartial(c, "", ""); }
+                continue;
+            }
             // Each part on its own: one stretch on the microphone can be the speakers' echo and then
             // me answering over it.
             if (IsEcho(c, start + edges[k], piece.Length, text))
@@ -500,7 +559,8 @@ public sealed class ListenEngine : IDisposable
             }
             said = true;
             Final?.Invoke(new HeardSegment(text, r.Lang, (start + edges[k]) / (double)rate, (start + edges[k + 1]) / (double)rate,
-                cut && last, piece, NewSpeaker: k > 0, Channel: c.Index, Fixes: LineFix.Kept(r.Fixes, text)));
+                cut && last, piece, NewSpeaker: c.NewStretch || k > 0, Channel: c.Index, Fixes: LineFix.Kept(r.Fixes, text)));
+            c.NewStretch = false;
         }
         return said;
     }
