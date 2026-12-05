@@ -12,7 +12,7 @@
 
             <!-- 1. 收听与识别 -->
             <TabItem Header="收听与识别">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,14,0,0">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,14,0,0" FocusVisualStyle="{x:Null}">
                     <StackPanel>
                         <Border Style="{StaticResource Panel}">
                             <StackPanel>
@@ -63,7 +63,7 @@
 
             <!-- 2. AI 引擎（统一双模式：本地 CLI 桥接 / 在线云端 API） -->
             <TabItem x:Name="AiEngineTab" Header="AI 引擎">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,14,0,0">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,14,0,0" FocusVisualStyle="{x:Null}">
                     <StackPanel>
                         <!-- Mode Switcher: Two Visual Cards -->
                         <Border Style="{StaticResource Panel}">
@@ -92,7 +92,7 @@
                                                     <TextBlock Text="本地 CLI 桥接" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource Ink}"/>
                                                 </StackPanel>
                                             </DockPanel>
-                                            <TextBlock Text="复用电脑已登录的 Antigravity / Codex / Gemini / Claude 订阅" FontSize="11.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,6,0,0" LineHeight="17"/>
+                                            <TextBlock Text="复用电脑已登录的 Antigravity / Codex / Claude 订阅" FontSize="11.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,6,0,0" LineHeight="17"/>
                                         </StackPanel>
                                     </Border>
 
@@ -207,7 +207,30 @@
                                 <!-- Minimal Form -->
                                 <StackPanel x:Name="EditorCard">
                                     <DockPanel Style="{StaticResource Row}">
-                                        <PasswordBox x:Name="KeyBox" DockPanel.Dock="Right" Width="360"/>
+                                        <Grid DockPanel.Dock="Right" Width="360">
+                                            <PasswordBox x:Name="KeyBox"
+                                                         Padding="11,6,82,6"
+                                                         PasswordChanged="KeyBox_Changed"
+                                                         GotKeyboardFocus="KeyBox_FocusChanged"
+                                                         LostKeyboardFocus="KeyBox_FocusChanged">
+                                                <PasswordBox.ContextMenu>
+                                                    <ContextMenu>
+                                                        <MenuItem Header="粘贴" Command="ApplicationCommands.Paste"/>
+                                                        <MenuItem Header="清空输入" Click="ClearKeyInput_Click"/>
+                                                    </ContextMenu>
+                                                </PasswordBox.ContextMenu>
+                                            </PasswordBox>
+                                            <!-- Read-only, hit-test-transparent masked display so saved keys are visible without exposing or copying secrets. -->
+                                            <DockPanel x:Name="KeyOverlay" IsHitTestVisible="False" Focusable="False"
+                                                       Margin="12,0,8,0" VerticalAlignment="Center" LastChildFill="True">
+                                                <Border x:Name="KeyStatusBadge" DockPanel.Dock="Right" CornerRadius="6"
+                                                        Padding="7,2" Margin="8,0,0,0" VerticalAlignment="Center" Visibility="Collapsed">
+                                                    <TextBlock x:Name="KeyStatusBadgeText" FontSize="10.5" FontWeight="SemiBold"/>
+                                                </Border>
+                                                <TextBlock x:Name="KeyMaskText" FontSize="12.5" VerticalAlignment="Center"
+                                                           TextTrimming="CharacterEllipsis"/>
+                                            </DockPanel>
+                                        </Grid>
                                         <TextBlock Text="API Key" FontWeight="SemiBold" VerticalAlignment="Center"/>
                                     </DockPanel>
                                     <DockPanel Margin="0,-2,0,8">
@@ -284,7 +307,7 @@
 
             <!-- 3. 会议 -->
             <TabItem Header="{local:Loc Key='会议'}">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,14,0,0">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,14,0,0" FocusVisualStyle="{x:Null}">
                     <StackPanel>
                         <Border Style="{StaticResource Panel}">
                             <StackPanel>
@@ -315,7 +338,7 @@
 
             <!-- 4. 通用 -->
             <TabItem Header="{local:Loc Key='通用'}">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,14,0,0">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,14,0,0" FocusVisualStyle="{x:Null}">
                     <StackPanel>
                         <Border Style="{StaticResource Panel}">
                             <StackPanel>

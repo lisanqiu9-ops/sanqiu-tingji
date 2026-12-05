@@ -25,11 +25,14 @@ public partial class SettingsWindow : Window
     private readonly AppModel model;
     private bool loading = true;
     private string currentInstallCmd = "";
+    private string? savedKeyMask;
+    private bool currentKeyOptional;
 
     public SettingsWindow(AppModel model)
     {
         this.model = model;
         InitializeComponent();
+        CommandManager.AddPreviewExecutedHandler(KeyBox, BlockKeyCopyOrCut);
         Native.ApplyLiquidGlass(this, dark: false);
         UiText.Set(this, "Title", () => $"{Brand.Name} · 设置");
         Icon = Icons.Mark(64, false);
@@ -339,15 +342,86 @@ public partial class SettingsWindow : Window
         ModelBox.Text = current;
     }
 
+    private static readonly FontFamily KeyMaskFont = new("Consolas, Microsoft YaHei UI");
+    private static readonly Brush KeySavedMaskBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x25, 0x2C, 0x3E)));
+    private static readonly Brush KeySavedFocusedBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x7A, 0x83, 0x96)));
+    private static readonly Brush KeyPlaceholderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x8A, 0x93, 0xA6)));
+    private static readonly Brush KeySavedBadgeBg = Freeze(new SolidColorBrush(Color.FromArgb(0x20, 0x28, 0xCD, 0x41)));
+    private static readonly Brush KeySavedBadgeFg = Freeze(new SolidColorBrush(Color.FromRgb(0x16, 0x7E, 0x45)));
+    private static readonly Brush KeyPendingBadgeBg = Freeze(new SolidColorBrush(Color.FromArgb(0x1C, 0x00, 0x7A, 0xFF)));
+
+    private static Brush Freeze(SolidColorBrush b) { b.Freeze(); return b; }
+
+    private static void BlockKeyCopyOrCut(object sender, ExecutedRoutedEventArgs e)
+    {
+        if (e.Command == ApplicationCommands.Copy || e.Command == ApplicationCommands.Cut)
+        {
+            e.Handled = true;
+        }
+    }
+
+    private void KeyBox_Changed(object sender, RoutedEventArgs e) => UpdateKeyOverlay();
+
+    private void KeyBox_FocusChanged(object sender, KeyboardFocusChangedEventArgs e) => UpdateKeyOverlay();
+
+    private void ClearKeyInput_Click(object sender, RoutedEventArgs e)
+    {
+        KeyBox.Clear();
+        UpdateKeyOverlay();
+    }
+
+    private void UpdateKeyOverlay()
+    {
+        var hasDraft = KeyBox.Password.Length > 0;
+        KeyHint.Foreground = Theme.Grey;
+
+        if (hasDraft)
+        {
+            KeyMaskText.Text = "";
+            KeyStatusBadge.Background = KeyPendingBadgeBg;
+            KeyStatusBadgeText.Foreground = Theme.Primary;
+            KeyStatusBadgeText.Text = "待保存";
+            KeyStatusBadge.Visibility = Visibility.Visible;
+            KeyBox.ToolTip = "已填入新 API Key（不可复制），点「保存并验证」后加密生效";
+            KeyHint.Text = "已填入新 API Key（不可复制），点下方「保存并验证」后加密生效";
+            return;
+        }
+
+        if (savedKeyMask != null)
+        {
+            KeyMaskText.FontFamily = KeyMaskFont;
+            KeyMaskText.Text = savedKeyMask;
+            KeyMaskText.Foreground = KeyBox.IsKeyboardFocused ? KeySavedFocusedBrush : KeySavedMaskBrush;
+            KeyStatusBadge.Background = KeySavedBadgeBg;
+            KeyStatusBadgeText.Foreground = KeySavedBadgeFg;
+            KeyStatusBadgeText.Text = "● 已保存";
+            KeyStatusBadge.Visibility = Visibility.Visible;
+            KeyBox.ToolTip = "已在本机加密保存，不可查看或复制；直接输入新 Key 可替换，留空则保持不变";
+            KeyHint.Text = currentKeyOptional
+                ? "这个服务不需要 API Key（直接点保存并验证即可）"
+                : "已在本机加密保存，无法复制；直接输入新 Key 可替换，留空保持不变";
+            return;
+        }
+
+        KeyMaskText.FontFamily = FontFamily;
+        KeyMaskText.Text = currentKeyOptional ? "此服务无需 API Key（选填）" : "请粘贴 API Key（如 sk-...）";
+        KeyMaskText.Foreground = KeyPlaceholderBrush;
+        KeyStatusBadge.Visibility = Visibility.Collapsed;
+        KeyBox.ToolTip = currentKeyOptional ? "此服务无需 API Key" : "仅在本机 Windows 凭据区加密保存，不可复制";
+        KeyHint.Text = currentKeyOptional
+            ? "这个服务不需要 API Key（直接点保存并验证即可）"
+            : "仅在本机 Windows 凭据区加密保存，绝不写入配置明文或上传代码仓";
+    }
+
     private void RenderPresetHints(ProviderPreset info, string providerId)
     {
         UiText.Set(PresetHint, "Text", () => L.T(info.Hint ?? ""));
         PresetHint.Visibility = info.Hint == null ? Visibility.Collapsed : Visibility.Visible;
         UrlBox.IsReadOnly = false;
         var saved = AIKey.Read(providerId);
-        KeyHint.Text = info.KeyOptional ? "这个服务不需要 API Key（直接点保存并验证即可）"
-            : saved != null ? $"已在本机加密保存 {AIKey.Masked(saved)}（留空则保持不变）"
-            : "仅在本机 Windows 凭据区加密保存，绝不写入配置明文或上传代码仓";
+        savedKeyMask = saved != null ? AIKey.Masked(saved) : null;
+        currentKeyOptional = info.KeyOptional;
+        UpdateKeyOverlay();
         UiText.Set(KeyLink, "Content", () => info.KeyOptional ? L.T("打开服务官网 ↗") : "去申请 Key ↗");
         KeyLink.Visibility = info.KeyUrl.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         ModelHint.Text = info.Models.Length > 0 ? "已默认填好推荐模型，也可直接输入或点右侧「拉取列表」" : "填好 Key 后点「拉取列表」，或直接输入模型名";
@@ -424,8 +498,20 @@ public partial class SettingsWindow : Window
         editing.BaseUrl = url.TrimEnd('/');
         UrlBox.Text = editing.BaseUrl;
         editing.Model = ModelBox.Text.Trim();
-        if (KeyBox.Password.Trim() is { Length: > 0 } key) AIKey.Save(editing.Id, key);
+        if (KeyBox.Password.Trim() is { Length: > 0 } key)
+        {
+            if (!AIKey.Save(editing.Id, key))
+            {
+                KeyHint.Text = "API Key 保存失败，请检查本机写入权限后重试";
+                KeyHint.Foreground = Theme.Warn;
+                return false;
+            }
+        }
+        var saved = AIKey.Read(editing.Id);
+        savedKeyMask = saved != null ? AIKey.Masked(saved) : null;
+        currentKeyOptional = editing.Info.KeyOptional;
         KeyBox.Clear();
+        UpdateKeyOverlay();
         model.SaveSettings();
         return true;
     }
@@ -453,6 +539,8 @@ public partial class SettingsWindow : Window
     private async void FetchModels_Click(object sender, RoutedEventArgs e)
     {
         if (!ApplyEditor() || editing == null) return;
+        model.Ai.Refresh();
+        RenderKey();
         FetchBtn.IsEnabled = false;
         ModelHint.Text = "正在拉取模型列表…";
         try
@@ -637,7 +725,7 @@ public partial class SettingsWindow : Window
         var was = loading;
         loading = true;
         var s = model.Settings;
-        // Migrate legacy presets (e.g. removed workbuddy) or self-heal extensionless npm shims when opening settings.
+        // Migrate legacy presets (e.g. removed workbuddy/gemini) or self-heal extensionless npm shims when opening settings.
         if (CliBridge.TryAutoConfigure(s)) model.SaveSettings();
         detectedClis = CliBridge.DetectInstalled();
         var preset = CliBridge.FindPreset(s.CliNotesPreset);
@@ -648,7 +736,7 @@ public partial class SettingsWindow : Window
         }).ToArray(), preset.Id);
         Fill(CliModeBox,
             [(CliInputMode.Argument.ToString(), "命令行参数（适合 agy 等）"),
-             (CliInputMode.Stdin.ToString(), "标准输入 stdin（适合 codex / gemini / claude）"),
+             (CliInputMode.Stdin.ToString(), "标准输入 stdin（适合 codex / claude）"),
              (CliInputMode.PromptFile.ToString(), "临时文件 {prompt_file}（适合自定义脚本）")],
             s.CliNotesInputMode.ToString());
         CliCmdBox.Text = string.IsNullOrWhiteSpace(s.CliNotesCommand) ? preset.Executable : s.CliNotesCommand;

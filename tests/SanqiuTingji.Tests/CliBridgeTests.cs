@@ -69,6 +69,24 @@ public sealed class CliBridgeTests : IDisposable
         Assert.NotEqual("workbuddy", settings.CliNotesPreset);
     }
 
+    [Fact]
+    public void RemovedGeminiCliPresetIsNotListedAndMigratesCleanly()
+    {
+        Assert.DoesNotContain(CliBridge.Presets, p => string.Equals(p.Id, "gemini", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(["agy", "codex", "claude", "custom"], CliBridge.Presets.Select(p => p.Id).ToArray());
+        Assert.Equal("custom", CliBridge.FindPreset("gemini").Id);
+
+        var settings = new AppSettings
+        {
+            CliNotesPreset = "gemini",
+            CliNotesCommand = "gemini",
+            CliNotesArgs = "-p test",
+            CliNotesEnabled = true,
+        };
+        Assert.True(CliBridge.TryAutoConfigure(settings));
+        Assert.NotEqual("gemini", settings.CliNotesPreset);
+    }
+
     public void Dispose()
     {
         try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }

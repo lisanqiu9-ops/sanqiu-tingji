@@ -80,7 +80,7 @@ public sealed class Session
         get
         {
             if (Renamed ?? !Title.StartsWith("会议 ")) return Title;
-            var name = Notes?.SourceExcerpts == null ? Notes?.Title : null; // “Source excerpts” is a mode label, not a meeting name.
+            var name = Notes?.Title;
             if (string.IsNullOrEmpty(name)) return Title;
             var local = StartedAt.ToLocalTime();
             return (local.Year == DateTime.Now.Year ? local.ToString("M月d日") : local.ToString("yyyy年M月d日")) + " " + name;

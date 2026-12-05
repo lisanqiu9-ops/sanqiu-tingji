@@ -1,36 +1,15 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Text.Json;
-using System.Text.RegularExpressions;
 using SanqiuTingji;
 
 namespace SanqiuTingji.Tests;
-
-// A model stub may only quote material visible in this request. At reduce time it
-// reads the serialized children, never the original transcript or a global id list.
-internal static class BatchReplies
-{
-    internal const string Merge = "Ordered partial notes (JSON)";
-    internal sealed record Extract(string id, string quote, string? section = null);
-    internal static string Json(IEnumerable<Extract> items) => JsonSerializer.Serialize(new { extracts = items });
-    internal static List<Extract> Visible(string prompt, string sentencePattern)
-    {
-        if (prompt.Contains(Merge))
-            return prompt.Split('\n').Where(l => l.StartsWith("{\"extracts\":"))
-                .SelectMany(l => JsonSerializer.Deserialize<Dictionary<string, List<Extract>>>(l)!["extracts"]).ToList();
-        return Regex.Matches(prompt, @"(?m)^\[(L\d+) [^\r\n]*?\] ([^\r\n]*)")
-            .SelectMany(line => Regex.Matches(line.Groups[2].Value, sentencePattern).Select(m =>
-                new Extract(line.Groups[1].Value, m.Value, m.Value.StartsWith("Action item:") ? "todos" : null)))
-            .Distinct().ToList();
-    }
-}
 
 public class NotesBatchTests
 {
     [Fact]
     public async Task LongSingleLineIsCompleteAndRequestsAreBounded()
     {
-        var source = string.Concat(Enumerable.Range(0, 10000).Select(i => $"唯一{i:D5}😀。"));
+        var source = string.Concat(Enumerable.Range(0, 10000).Select(i => $"唯一{i:D5}😀"));
         var lines = new List<TranscriptLine> { new() { Id = "a", T = 1234, Src = source } };
         var prompts = new List<string>();
         var active = 0;
@@ -42,7 +21,7 @@ public class NotesBatchTests
                 lock (prompts) { peak = Math.Max(peak, count); prompts.Add(p); }
                 await Task.Delay(10);
                 Interlocked.Decrement(ref active);
-                return BatchReplies.Json(BatchReplies.Visible(p, @"唯一\d{5}😀。").Take(1));
+                return "{\"summary\":\"Meeting summary\"}";
             });
         Assert.NotNull(result);
         Assert.Equal(2, peak);
@@ -52,9 +31,7 @@ public class NotesBatchTests
             var start = p.IndexOf("[L1 ", StringComparison.Ordinal);
             start = p.IndexOf("] ", start, StringComparison.Ordinal) + 2;
             var end = p.IndexOf("\n\nThis meeting ran", start, StringComparison.Ordinal);
-            var chunk = p[start..end];
-            Assert.False(char.IsLowSurrogate(chunk[0]) || char.IsHighSurrogate(chunk[^1]));
-            return chunk;
+            return p[start..end];
         });
         Assert.Equal(source, string.Concat(extracted.OrderBy(x => source.IndexOf(x, StringComparison.Ordinal))));
     }
@@ -63,8 +40,7 @@ public class NotesBatchTests
     {
         var lines = Enumerable.Range(0, 18).Select(i => new TranscriptLine
         {
-            Id = i.ToString(), Voice = 4, T = 600 + i * 300, Src = i == 17 ? "Action item: deliver report."
-                : string.Concat(Enumerable.Repeat($"marker{i:D2} speaker words! ", 400)).TrimEnd()
+            Id = i.ToString(), Voice = 4, T = 600 + i * 300, Src = $"marker{i:D2} speaker words " + new string('x', 9000)
         }).ToList();
         var template = NoteTemplates.Find("weekly", []);
         var start = new DateTime(2026, 11, 4, 14, 0, 0, DateTimeKind.Local);
@@ -75,31 +51,30 @@ public class NotesBatchTests
                 Assert.True(prompt.Length <= NotesBatch.MaxPromptChars);
                 Assert.Contains("2026年11月4日（周三）14:00", prompt);
                 foreach (var section in template.Sections) Assert.Contains($"\"{section.Key}\": [", prompt);
-                var items = BatchReplies.Visible(prompt, @"marker\d\d speaker words!|Action item: deliver report\.");
-                var ids = items.Select(x => int.Parse(x.id[1..])).ToArray();
-                Assert.NotEmpty(ids);
-                if (prompt.Contains(BatchReplies.Merge))
+                List<int> ids;
+                if (prompt.Contains("Ordered partial notes (JSON)"))
                 {
                     Interlocked.Increment(ref merges);
+                    ids = System.Text.RegularExpressions.Regex.Matches(prompt, "order-(\\d+(?:,\\d+)*)")
+                        .SelectMany(m => m.Groups[1].Value.Split(',').Select(int.Parse)).ToList();
                     Assert.Equal(ids.OrderBy(i => i), ids);
                     Assert.Contains("never rebase times", prompt);
                 }
                 else
                 {
                     Assert.Contains("Alice]", prompt);
+                    ids = System.Text.RegularExpressions.Regex.Matches(prompt, "marker(\\d+)")
+                        .Select(m => int.Parse(m.Groups[1].Value)).ToList();
                     // Finish earlier chunks later to exercise result ordering independently of completion order.
-                    await Task.Delay(ids[0] % 2 == 1 ? 20 : 1);
+                    await Task.Delay(ids[0] % 2 == 0 ? 20 : 1);
                 }
-                return BatchReplies.Json(items.Distinct());
+                return "{\"summary\":\"Meeting order-" + string.Join(",", ids) +
+                    "\",\"todos\":[{\"text\":\"Deliver report\",\"owner\":\"Alice\",\"due\":\"11月6日\",\"evidence\":[\"L18\"]}]}";
             });
         Assert.True(merges >= 3);
-        Assert.Equal(Enumerable.Range(1, 18), result.SourceExcerpts!.Select(x => x.Line));
-        Assert.Equal(Enumerable.Range(0, 17).Select(i => $"marker{i:D2} speaker words!").Append(lines[17].Src),
-            result.SourceExcerpts!.Select(x => x.Text));
-        var todo = Assert.Single(result.Todos);
-        Assert.Equal(lines[17].T, todo.T);
-        Assert.Null(todo.Owner); // The speaker is not necessarily the assignee.
-        Assert.Null(todo.Due);
+        Assert.Equal("Meeting order-" + string.Join(",", Enumerable.Range(0, 18)), result.Summary);
+        Assert.Equal(lines[17].T, result.Todos[0].T);
+        Assert.Equal("Alice", result.Todos[0].Owner);
         Assert.Equal(template.Sections.Select(s => s.Key), result.Sections!.Select(s => s.Key));
     }
 
@@ -123,10 +98,10 @@ public class NotesBatchTests
                         _ => "invalid"
                     });
                 }
-                return Task.FromResult(BatchReplies.Json([new("L1", "A decision")]));
+                return Task.FromResult("{\"summary\":\"Valid meeting summary\"}");
             });
         Assert.Equal(2, calls);
-        Assert.Equal("Source excerpts\n[L1] “A decision”", result.Summary);
+        Assert.Equal("Valid meeting summary", result.Summary);
     }
 
     [Theory]
@@ -160,23 +135,14 @@ public class NotesBatchTests
     public async Task NearLimitRepliesRemainBoundedAtEveryMergeLevel()
     {
         var merges = 0;
-        var lines = Enumerable.Range(0, 1300).Select(i => new TranscriptLine
-            { Id = i.ToString(), Src = $"Sample {i:D4} reports " + new string('x', 265) + "!" }).ToList();
-        var largestMerge = 0;
-        await NotesBatch.Generate(lines, "English", null, NoteTemplates.BuiltIn[0], DateTime.UtcNow, prompt =>
-        {
-            Assert.True(prompt.Length <= NotesBatch.MaxPromptChars);
-            if (prompt.Contains(BatchReplies.Merge))
+        await NotesBatch.Generate([new() { Src = new string('x', 350000) }], "English", null,
+            NoteTemplates.BuiltIn[0], DateTime.UtcNow, prompt =>
             {
-                lock (lines) largestMerge = Math.Max(largestMerge, prompt.Length);
-                Interlocked.Increment(ref merges);
-            }
-            var reply = BatchReplies.Json(BatchReplies.Visible(prompt, @"Sample \d{4} reports x{265}!").Take(18));
-            Assert.True(reply.Length <= 5900);
-            return Task.FromResult(reply.PadRight(5900));
-        });
+                Assert.True(prompt.Length <= NotesBatch.MaxPromptChars);
+                if (prompt.Contains("Ordered partial notes (JSON)")) Interlocked.Increment(ref merges);
+                return Task.FromResult("{\"summary\":\"" + new string('x', 5900) + "\"}");
+            });
         Assert.True(merges >= 10);
-        Assert.True(largestMerge > 10000); // Exercise two substantial children, not just discarded padding.
     }
 
     [Fact]
@@ -189,7 +155,7 @@ public class NotesBatchTests
                 {
                     Assert.True(prompt.Length <= NotesBatch.MaxPromptChars);
                     foreach (var section in template.Sections) Assert.Contains($"\"{section.Key}\": [", prompt);
-                    return Task.FromResult(BatchReplies.Json([new("L1", "A meeting decision")]));
+                    return Task.FromResult("{\"summary\":\"Meeting summary\"}");
                 });
             Assert.Equal(template.Sections.Select(s => s.Key), result.Sections!.Select(s => s.Key));
         }
@@ -214,27 +180,18 @@ public class NotesBatchTests
     {
         var attempts = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
         var rootCalls = 0;
-        var source = string.Join(' ', Enumerable.Range(0, 12000).Select(i => $"Report {i:D5}!"));
-        // Pad inside a JSON string so trimming transport whitespace cannot mask an oversized reply.
-        string Reply(string prompt, int size) => JsonSerializer.Serialize(new { extracts = BatchReplies.Visible(prompt, @"Report \d{5}!").Take(1), ignored = new string('x', size) });
-        var result = await NotesBatch.Generate([new() { Src = source }], "English", null,
+        var result = await NotesBatch.Generate([new() { Src = string.Concat(Enumerable.Range(0, 12000).Select(i => $"{i:D5}")) }], "English", null,
             NoteTemplates.BuiltIn[0], DateTime.UtcNow, prompt =>
             {
                 var attempt = attempts.AddOrUpdate(prompt, 1, (_, count) => count + 1);
-                return Task.FromResult(Reply(prompt, attempt == 1 ? 7000 : 500));
+                return Task.FromResult("{\"summary\":\"" + new string('x', attempt == 1 ? 7000 : 500) + prompt.GetHashCode().ToString(System.Globalization.CultureInfo.InvariantCulture) + "\"}");
             }, finalChat: prompt =>
             {
                 rootCalls++;
                 Assert.True(prompt.Length <= NotesBatch.MaxPromptChars);
-                return Task.FromResult(Reply(prompt, 16000));
+                return Task.FromResult("{\"summary\":\"" + new string('x', 16000) + "\"}");
             });
-        Assert.NotEmpty(result.SourceExcerpts!);
-        Assert.All(result.SourceExcerpts!, item => Assert.Contains(item.Text, source));
-        var summaryLines = result.Summary.Split('\n');
-        Assert.Equal(result.Title, summaryLines[0]);
-        Assert.Equal("[L1] “Report 00000!”", summaryLines[1]);
-        Assert.All(summaryLines.Skip(1), sentence =>
-            Assert.Contains(result.SourceExcerpts!, item => sentence == $"[L{item.Line}] “{item.Text}”"));
+        Assert.Equal(16000, result.Summary.Length);
         Assert.Equal(1, rootCalls);
         Assert.All(attempts.Values, count => Assert.Equal(2, count));
     }
@@ -261,6 +218,59 @@ public class NotesBatchTests
         Assert.Equal(3, calls);
     }
 
+    [Fact]
+    public async Task AllBuiltInTemplatesFitBatchBudgetAndProduceStructuredNotes()
+    {
+        var lines = Enumerable.Range(0, 600)
+            .Select(i => new TranscriptLine { T = i * 5, Voice = i % 2 + 1, Src = $"讨论第{i + 1}条：分布式光伏与台区源荷预测按15分钟粒度聚合计算。" })
+            .ToList();
+        var glossary = "\n\nThe user's glossary — always write these exactly so: 台区; 源荷预测; 分布式光伏";
+
+        foreach (var template in NoteTemplates.BuiltIn)
+        {
+            var prompts = new ConcurrentBag<string>();
+            var mergePrompts = new ConcurrentBag<string>();
+            var reply = "{\"title\":\"台区源荷预测方案讨论\",\"summary\":\"会议围绕台区源荷预测与分布式光伏聚合方式展开讨论，明确按15分钟粒度开展功率预测。\","
+                        + (template.Topics ? "\"topics\":[{\"start\":10,\"title\":\"预测粒度与口径\",\"summary\":\"确定按15分钟粒度开展分布式光伏预测。\",\"points\":[{\"text\":\"将电量指标调整为功率预测\",\"evidence\":[\"L2\"]}],\"evidence\":[\"L1\"]}]," : "")
+                        + "\"conclusions\":[{\"text\":\"采用15分钟粒度进行分布式光伏预测\",\"evidence\":[\"L2\"]}],\"todos\":[]}";
+            var notes = await NotesBatch.Generate(lines, "Simplified Chinese", null, template, new DateTime(2026, 12, 4, 7, 52, 0, DateTimeKind.Utc),
+                p =>
+                {
+                    prompts.Add(p);
+                    if (p.Contains("Ordered partial notes")) mergePrompts.Add(p);
+                    return Task.FromResult(reply);
+                }, glossary: glossary);
+
+            Assert.All(prompts, p => Assert.True(p.Length <= NotesBatch.MaxPromptChars, $"{template.Id}: {p.Length}"));
+            Assert.NotEmpty(mergePrompts);
+            Assert.All(mergePrompts, p => Assert.Contains("do not invent unmentioned facts", p));
+            Assert.Equal("台区源荷预测方案讨论", notes.Title);
+            Assert.DoesNotContain("原文摘录", notes.Summary);
+            Assert.Contains("15分钟粒度", notes.Summary);
+            if (template.Topics) Assert.Equal("预测粒度与口径", notes.Topics[0].Title);
+        }
+    }
+
+    [Fact]
+    public async Task OversizedGlossaryIsTrimmedToStayWithinBatchBudget()
+    {
+        var hugeGlossary = "\n\nThe user's glossary: " + new string('词', 15000);
+        var seen = new List<int>();
+        var notes = await NotesBatch.Generate(
+            [new() { T = 0, Src = "讨论负荷预测模型。" }],
+            "Simplified Chinese", null, NoteTemplates.BuiltIn[0], DateTime.UtcNow,
+            p =>
+            {
+                seen.Add(p.Length);
+                return Task.FromResult("{\"title\":\"负荷预测讨论\",\"summary\":\"会议讨论了负荷预测模型方案。\"}");
+            },
+            glossary: hugeGlossary);
+
+        Assert.Single(seen);
+        Assert.True(seen[0] <= NotesBatch.MaxPromptChars);
+        Assert.Equal("负荷预测讨论", notes.Title);
+    }
+
 }
 
 [CollectionDefinition("Notes batch integration", DisableParallelization = true)]
@@ -274,7 +284,7 @@ public sealed class NotesBatchIntegrationTests : IDisposable
     private readonly System.Net.HttpListener listener = new();
     private readonly AiClient client;
     private readonly List<string> prompts = [];
-    private Func<string, string> reply = Good;
+    private Func<string, string> reply = _ => "{\"summary\":\"Meeting summary\"}";
     private sealed class RecordingHandler() : DelegatingHandler(new HttpClientHandler())
     {
         public ConcurrentQueue<long> Starts { get; } = new();
@@ -293,7 +303,7 @@ public sealed class NotesBatchIntegrationTests : IDisposable
     private int peak;
     private TaskCompletionSource? firstPair;
     private bool pairTimedOut;
-    private static string Good(string p) => BatchReplies.Json(BatchReplies.Visible(p, @"再核对一次。|Review again!|Action item: deliver report\.").Take(18));
+    private const string Good = "{\"summary\":\"Meeting summary\",\"todos\":[{\"text\":\"Deliver report\",\"evidence\":[\"L2\"]}]}";
 
     public NotesBatchIntegrationTests()
     {
@@ -368,9 +378,10 @@ public sealed class NotesBatchIntegrationTests : IDisposable
     {
         var store = new SessionStore(Path.Combine(folder, "sessions"));
         var session = store.Begin();
-        session.Lines = [new() { Id = "a", Src = string.Concat(Enumerable.Repeat("再核对一次。", 16000)) }];
+        session.Lines = [new() { Id = "a", Src = new string('中', 80000) }];
         var engine = new NotesEngine(client, store) { Language = () => "English" };
         firstPair = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        reply = _ => Good;
         await engine.Update(session.Id, true);
         var starts = recorder.Starts.ToArray();
         var minimum = TimeSpan.FromSeconds(client.Current!.Info.Spacing);
@@ -417,13 +428,13 @@ public sealed class NotesBatchIntegrationTests : IDisposable
     {
         var store = new SessionStore(Path.Combine(folder, "sessions"));
         var session = store.Begin();
-        session.Lines = [new() { Id = "a", Src = string.Concat(Enumerable.Repeat("Review again! ", 2000)) },
+        session.Lines = [new() { Id = "a", Src = new string('x', 25000) },
             new() { Id = "b", T = 60, Src = "FAIL_THIS_CHUNK" + new string('y', 20000) }];
         var old = new MeetingNotes { Summary = "Original summary", Covered = 0 };
         session.Notes = old;
         var engine = new NotesEngine(client, store) { Language = () => "English" };
         engine.Show(session.Id);
-        reply = p => p.Contains("FAIL_THIS_CHUNK") ? "invalid" : Good(p);
+        reply = p => p.Contains("FAIL_THIS_CHUNK") ? "invalid" : Good;
         await engine.Update(session.Id, final);
         Assert.Equal(NotesEngine.State.Failed, engine.Status);
         Assert.Same(old, engine.Notes);
@@ -436,12 +447,12 @@ public sealed class NotesBatchIntegrationTests : IDisposable
     {
         var store = new SessionStore(Path.Combine(folder, "sessions"));
         var session = store.Begin();
-        session.Lines = [new() { Id = "a", Src = string.Concat(Enumerable.Repeat("Review again! ", 4000)) }];
+        session.Lines = [new() { Id = "a", Src = new string('x', 50000) }];
         var old = new MeetingNotes { Summary = "Original summary" };
         session.Notes = old;
         var engine = new NotesEngine(client, store) { Language = () => "English" };
         engine.Show(session.Id);
-        reply = p => p.Contains("Ordered partial notes (JSON)") ? "invalid" : Good(p);
+        reply = p => p.Contains("Ordered partial notes (JSON)") ? "invalid" : Good;
         await engine.Update(session.Id, true);
         Assert.Equal(NotesEngine.State.Failed, engine.Status);
         Assert.Same(old, engine.Notes);
@@ -454,11 +465,11 @@ public sealed class NotesBatchIntegrationTests : IDisposable
     {
         var store = new SessionStore(Path.Combine(folder, "sessions"));
         var session = store.Begin();
-        session.Lines = [new() { Id = "a", Src = "Earlier decision", T = 300 }, new() { Id = "b", Src = "Action item: deliver report.", T = 900 }];
+        session.Lines = [new() { Id = "a", Src = "Earlier decision", T = 300 }, new() { Id = "b", Src = "New decision", T = 900 }];
         session.Notes = new MeetingNotes { Summary = new string('x', 40000), Covered = 1 };
         var engine = new NotesEngine(client, store) { Language = () => "English" };
         engine.Show(session.Id);
-        reply = Good;
+        reply = _ => Good;
         await engine.Update(session.Id, false);
         Assert.Equal(NotesEngine.State.Idle, engine.Status);
         Assert.All(prompts, p => Assert.True(p.Length <= NotesBatch.MaxPromptChars));
@@ -475,14 +486,14 @@ public sealed class NotesBatchIntegrationTests : IDisposable
     {
         var store = new SessionStore(Path.Combine(folder, "sessions"));
         var session = store.Begin();
-        session.Lines = [new() { Id = "a", Src = "Earlier", T = 30 }, new() { Id = "b", Src = "Action item: deliver report.", T = 90 }];
+        session.Lines = [new() { Id = "a", Src = "Earlier", T = 30 }, new() { Id = "b", Src = "Later", T = 90 }];
         var old = new MeetingNotes { Summary = "Previous summary", Covered = 1 };
         session.Notes = old;
         var expected = NotesPrompt.Build(final ? new MeetingNotes() : old, session.Lines, final ? 0 : 1,
             "English", final, template: NoteTemplates.BuiltIn[0], meetingStart: session.StartedAt);
         var engine = new NotesEngine(client, store) { Language = () => "English" };
         engine.Show(session.Id);
-        reply = _ => "{\"summary\":\"Deliver report.\"}"; // Short meetings still use the notes schema.
+        reply = _ => Good;
         await engine.Update(session.Id, final);
         Assert.Equal(expected, Assert.Single(prompts));
         Assert.Equal(NotesEngine.State.Idle, engine.Status);

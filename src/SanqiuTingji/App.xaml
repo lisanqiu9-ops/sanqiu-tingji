@@ -1111,14 +1111,15 @@
         <Style TargetType="PasswordBox">
             <Setter Property="FontFamily" Value="{StaticResource UiFont}"/>
             <Setter Property="Foreground" Value="{StaticResource Ink}"/>
-            <Setter Property="Background" Value="#DCFFFFFF"/>
-            <Setter Property="BorderBrush" Value="{StaticResource GlassRim}"/>
+            <Setter Property="Background" Value="#F6F8FC"/>
+            <Setter Property="BorderBrush" Value="#2C16284C"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="Padding" Value="11,6"/>
             <Setter Property="FontSize" Value="12.5"/>
-            <Setter Property="MinHeight" Value="34"/>
+            <Setter Property="MinHeight" Value="36"/>
             <Setter Property="CaretBrush" Value="{StaticResource Primary}"/>
             <Setter Property="SelectionBrush" Value="{StaticResource Primary}"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="PasswordBox">
@@ -1136,10 +1137,11 @@
                                     <Condition Property="IsMouseOver" Value="True"/>
                                     <Condition Property="IsKeyboardFocused" Value="False"/>
                                 </MultiTrigger.Conditions>
-                                <Setter TargetName="b" Property="BorderBrush" Value="#44007AFF"/>
+                                <Setter TargetName="b" Property="Background" Value="#FAFCFF"/>
+                                <Setter TargetName="b" Property="BorderBrush" Value="#55007AFF"/>
                             </MultiTrigger>
                             <Trigger Property="IsKeyboardFocused" Value="True">
-                                <Setter TargetName="b" Property="Background" Value="#FAFFFFFF"/>
+                                <Setter TargetName="b" Property="Background" Value="#FFFFFF"/>
                                 <Setter TargetName="b" Property="BorderBrush" Value="{StaticResource Primary}"/>
                                 <Setter TargetName="ring" Property="BorderBrush" Value="#26007AFF"/>
                             </Trigger>

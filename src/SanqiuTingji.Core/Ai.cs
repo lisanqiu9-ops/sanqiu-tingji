@@ -63,8 +63,8 @@ public static class AIKey
         lock (Cache) Cache[providerId] = null;
     }
 
-    /// "sk-…3f9a" for display.
-    public static string Masked(string key) => key.Length <= 8 ? "••••" : key[..3] + new string('•', 12) + key[^4..];
+    /// "sk-••••••••••••3f9a" for display without exposing middle characters or exact key length.
+    public static string Masked(string key) => key.Length <= 10 ? new string('•', 12) : key[..3] + new string('•', 12) + key[^4..];
 }
 
 public enum AiFailure { NoKey, InvalidKey, RateLimited, Hijacked, Timeout, Http, Network, Parse, EmptyReply, Truncated }

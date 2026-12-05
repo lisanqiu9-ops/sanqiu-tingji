@@ -14,12 +14,45 @@
     <Product>三秋听记</Product>
     <Title>三秋听记</Title>
     <RootNamespace>SanqiuTingji.App</RootNamespace>
-    <Version>1.0.16</Version>
+    <Version>1.0.17</Version>
     <!-- Program.Main runs Velopack's install / update hooks before WPF starts. -->
     <StartupObject>SanqiuTingji.App.Program</StartupObject>
     <!-- Regenerate with SanqiuTingji.exe and the export-icon switch (see Icons.SaveIco) when the mark changes. -->
     <ApplicationIcon>..\..\assets\SanqiuTingji.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="UpdaterUi\**" />
+    <None Include="UpdaterUi\UpdatingHost.cs" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <UpdatingHostCsc>$(SystemRoot)\Microsoft.NET\Framework64\v4.0.30319\csc.exe</UpdatingHostCsc>
+    <UpdatingHostSrc>$(MSBuildProjectDirectory)\UpdaterUi\UpdatingHost.cs</UpdatingHostSrc>
+    <UpdatingHostIcon>$(MSBuildProjectDirectory)\..\..\assets\SanqiuTingji.ico</UpdatingHostIcon>
+    <UpdatingHostManifest>$(MSBuildProjectDirectory)\..\..\installer\app.manifest</UpdatingHostManifest>
+  </PropertyGroup>
+
+  <!-- Built on Windows' built-in .NET Framework 4.8 so it needs no extra packages and runs from %TEMP%
+       during updates without locking anything inside Velopack's current/ folder. -->
+  <Target Name="BuildUpdatingHost"
+          BeforeTargets="AssignTargetPaths;PrepareResources"
+          Condition="'$(DesignTimeBuild)' != 'true' and Exists('$(UpdatingHostCsc)') and Exists('$(UpdatingHostSrc)')"
+          Inputs="$(UpdatingHostSrc);$(UpdatingHostIcon);$(UpdatingHostManifest)"
+          Outputs="$(IntermediateOutputPath)SanqiuTingji.Updating.exe">
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <Exec Command="&quot;$(UpdatingHostCsc)&quot; /nologo /target:winexe /platform:x64 /optimize+ /utf8output /win32icon:&quot;$(UpdatingHostIcon)&quot; /win32manifest:&quot;$(UpdatingHostManifest)&quot; /resource:&quot;$(UpdatingHostIcon)&quot;,SanqiuTingji.ico /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /out:&quot;$(IntermediateOutputPath)SanqiuTingji.Updating.exe&quot; &quot;$(UpdatingHostSrc)&quot;" />
+  </Target>
+
+  <Target Name="EmbedUpdatingHost"
+          AfterTargets="BuildUpdatingHost"
+          BeforeTargets="AssignTargetPaths;PrepareResources"
+          Condition="Exists('$(IntermediateOutputPath)SanqiuTingji.Updating.exe')">
+    <ItemGroup>
+      <EmbeddedResource Remove="$(IntermediateOutputPath)SanqiuTingji.Updating.exe" />
+      <EmbeddedResource Include="$(IntermediateOutputPath)SanqiuTingji.Updating.exe" LogicalName="SanqiuTingji.Updating.exe" />
+    </ItemGroup>
+  </Target>
 
   <ItemGroup>
     <ProjectReference Include="..\SanqiuTingji.Core\SanqiuTingji.Core.csproj" />

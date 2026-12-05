@@ -39,6 +39,24 @@ public sealed class Updates
 
     public bool Installed => manager?.IsInstalled == true;
 
+    /// Root installation folder holding Update.exe and current/, when running as a Velopack install.
+    public string? InstallRoot
+    {
+        get
+        {
+            if (!Installed) return null;
+            try
+            {
+                var current = AppContext.BaseDirectory.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+                var parent = System.IO.Directory.GetParent(current)?.FullName;
+                if (!string.IsNullOrEmpty(parent) && System.IO.File.Exists(System.IO.Path.Combine(parent, "Update.exe")))
+                    return parent;
+            }
+            catch { }
+            return null;
+        }
+    }
+
     public string Version => manager?.CurrentVersion?.ToString()
                              ?? typeof(Updates).Assembly.GetName().Version?.ToString(3) ?? "?";
 
@@ -178,11 +196,14 @@ public sealed class Updates
         return outp;
     }
 
-    /// Applies the downloaded version and starts it. The caller has already stopped the meeting.
+    /// Applies the downloaded version silently (no legacy Windows blue-"i" TaskDialog) and restarts
+    /// into the new version once this process exits. The caller has already stopped the meeting.
     public void ApplyAndRestart()
     {
         if (manager == null || ready == null) return;
-        manager.ApplyUpdatesAndRestart(ready.TargetFullRelease);
+        var target = ready.TargetFullRelease;
+        ready = null;
+        manager.WaitExitThenApplyUpdates(target, silent: true, restart: true);
     }
 
     /// On quit: apply a version the user already downloaded, once we have exited.

@@ -59,9 +59,9 @@ public sealed class AppSettings
     public AiEngineMode AiMode { get; set; } = AiEngineMode.LocalCli;
     /// Automatically run the configured AI engine right after a meeting stops (off by default: manual trigger).
     public bool AutoCliNotesOnEnd { get; set; }
-    /// Enable automatic meeting notes generation via a local AI CLI (agy / codex / gemini / claude / custom).
+    /// Enable automatic meeting notes generation via a local AI CLI (agy / codex / claude / custom).
     public bool CliNotesEnabled { get; set; }
-    /// Selected CLI preset id ("agy", "codex", "gemini", "claude", "custom").
+    /// Selected CLI preset id ("agy", "codex", "claude", "custom").
     public string CliNotesPreset { get; set; } = "agy";
     /// Local CLI executable name or full path.
     public string? CliNotesCommand { get; set; }

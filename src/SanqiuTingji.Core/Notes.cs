@@ -19,8 +19,6 @@ public sealed class MeetingNotes
     /// The template's parts in its order (decisions and to-dos included), as written.
     public List<NoteSection>? Sections { get; set; }
     public string? TemplateId { get; set; }
-    /// Source line numbers are one-based, scoped to the transcript used for this generation.
-    public List<NoteExcerpt>? SourceExcerpts { get; set; }
     public int Covered { get; set; }
     public DateTime? UpdatedAt { get; set; }
     public bool Final { get; set; }
@@ -35,8 +33,6 @@ public sealed class MeetingNotes
         new() { Key = "todos", Title = "待办事项", Style = "todo", Items = Todos },
     ];
 }
-
-public sealed record NoteExcerpt(int Line, string Text);
 
 public sealed class NoteSection
 {
@@ -181,7 +177,7 @@ public static class NotesPrompt
         p.Append("\n\nReturn the full notes as one JSON object with exactly these keys:\n");
         p.Append("{\"title\": \"the meeting's name: what it is about, a few words\",\n");
         var summaryRange = final
-            ? "only the distinct facts the speakers actually stated; one sentence suffices when the material repeats"
+            ? (template.Topics ? "3-5 concrete sentences on context, discussion, and outcomes" : "4-6 concrete sentences on context, facts, and outcomes")
             : (template.Topics ? "2-3 sentences on the whole meeting so far" : "3-5 sentences on the whole meeting so far");
         p.Append($" \"summary\": \"{summaryRange}\",\n");
         if (template.Topics)
@@ -207,13 +203,13 @@ public static class NotesPrompt
         if (template.Focus.Length > 0) p.Append($"- Focus: {template.Focus}\n");
         p.Append("- title: a name for the whole meeting, like a calendar entry (at most 12 Chinese characters or 6 words; no date, no quotes, not \"会议\" alone). Keep the current title unless the meeting's subject has clearly changed.\n");
         p.Append(final
-            ? "- summary: state supported facts once. Missing context, reasons or outcomes stay missing. Repetition is not agreement or new work.\n"
+            ? $"- summary: {(template.Topics ? "3-5" : "4-6")} specific, clear sentences covering context, core facts, and conclusions (shorter if the meeting is brief or repetitive); no vague filler, no invented facts, and never treat repetition as agreement or new work.\n"
             : $"- summary: at most {(template.Topics ? 3 : 5)} short sentences.\n");
         if (template.Topics)
         {
             p.Append($"- Topics in time order, at most 8 in total. A topic is a stretch of the meeting, usually 3-10 minutes, not a single remark: start a new one only when the subject clearly changes and the current topic started at least 2 minutes before the newest line{(final ? "" : "; add at most one new topic per update")}. Otherwise add to the current one, and merge small neighbouring topics. Keep earlier topics as they are unless new lines correct them. The last topic is the one being discussed now.\n");
             p.Append(final
-                ? "- Up to 6 points per topic; do not add facts to meet a minimum. Merge repeated points. A proposal, an open question and a decision are not interchangeable.\n"
+                ? "- 3-6 substantive points per topic with concrete facts, figures, options, and reasons (fewer if the discussion was brief — never invent facts to pad). Merge repeated points, and distinguish proposals or open questions from confirmed decisions.\n"
                 : "- At most 4 points per topic, each one short phrase. Merge rather than repeat.\n");
             if (template.Fishbone) p.Append("- Add a fishbone only to a topic that discusses causes, reasons or factors (3-5 branches); otherwise null.\n");
         }
@@ -534,10 +530,11 @@ public sealed class NotesEngine
             {
                 onProgress?.Invoke("正在分段整理长会议…");
                 next = await NotesBatch.Generate(lines, lang, names, template, session.StartedAt,
-                    p => ai.Chat(p, "Select source evidence as instructed. Return JSON only.",
+                    p => ai.Chat(p, $"Update the notes. Write them in {lang}.",
                         AiClient.Priority.Notes, json: true, maxTokens: 6000, timeout: TimeSpan.FromSeconds(90), ct: ct),
-                    finalChat: p => ai.Chat(p, "Select the final source evidence as instructed. Return JSON only.",
-                        AiClient.Priority.Notes, json: true, maxTokens: 6000, timeout: TimeSpan.FromSeconds(90), ct: ct), ct: ct, glossary: glossary);
+                    finalChat: p => ai.Chat(p, $"Update the notes. Write them in {lang}.",
+                        AiClient.Priority.Notes, json: true, maxTokens: 6000, timeout: TimeSpan.FromSeconds(90), ct: ct),
+                    ct: ct, glossary: glossary);
             }
             else
             {
@@ -562,10 +559,13 @@ public sealed class NotesEngine
                 return new(false, "云端纪要的语言与目标语言不符，已保留原纪要。");
             }
             if (!final) failures = 0;
-            if (next.SourceExcerpts == null)
+            NotesPrompt.CarryTimes(based, next);
+            if (next.Title == null)
             {
-                NotesPrompt.CarryTimes(based, next);
-                if (next.Title == null) next.Title = (id == ShownId ? Notes : session.Notes)?.Title;
+                var prevTitle = (id == ShownId ? Notes : session.Notes)?.Title;
+                if (prevTitle != null && !prevTitle.StartsWith("原文摘录", StringComparison.Ordinal)
+                    && !prevTitle.StartsWith("Source excerpts", StringComparison.OrdinalIgnoreCase))
+                    next.Title = prevTitle;
             }
             next.Covered = lines.Count;
             next.UpdatedAt = DateTime.UtcNow;

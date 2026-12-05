@@ -105,6 +105,11 @@ public partial class App : Application
         // Opened from the shortcut: show the meeting records. Started with Windows: stay in the tray.
         else if (!background) OpenMain();
         if (e.Args.Contains("--listen")) _ = ToggleListening();
+        if (data == null)
+        {
+            UpdateProgressLauncher.SignalAppReady();
+            UpdateProgressLauncher.CleanupStaleTempFiles();
+        }
         StartUpdateChecks();
     }
 
@@ -170,15 +175,20 @@ public partial class App : Application
             updateTimer?.Stop();
     }
 
-    /// Stops everything cleanly, then lets Velopack swap in the new version and start it.
+    /// Stops everything cleanly, launches our own branded updating window from %TEMP% (no file locks
+    /// in current/), then starts Velopack's silent updater waiting on our PID and exits so the new
+    /// version replaces files without showing the legacy Windows blue-"i" TaskDialog and restarts.
     public void RestartToUpdate()
     {
-        if (Updates.ReadyVersion == null) return;
+        var targetVersion = Updates.ReadyVersion;
+        if (targetVersion == null) return;
         Model.Shutdown();
+        UpdateProgressLauncher.TryLaunch(targetVersion, L.Language, Updates.InstallRoot);
         tray?.Dispose();
         single?.ReleaseMutex();
         single = null;
         Updates.ApplyAndRestart();
+        Shutdown();
     }
 
     private static Guid PathScopedTrayGuid()

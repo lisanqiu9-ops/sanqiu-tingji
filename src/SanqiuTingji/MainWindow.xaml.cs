@@ -1196,7 +1196,7 @@ public partial class MainWindow : Window
         if ((session.Renamed ?? !session.Title.StartsWith("会议 ")) || L.Language == "zh-CN") return session.DisplayTitle;
         var date = session.StartedAt.ToLocalTime();
         var culture = System.Globalization.CultureInfo.GetCultureInfo(L.Language);
-        return session.Notes?.SourceExcerpts == null && !string.IsNullOrEmpty(session.Notes?.Title)
+        return !string.IsNullOrEmpty(session.Notes?.Title)
             ? date.ToString("m", culture) + " " + session.Notes.Title
             : L.F("会议 {0}", date.ToString("g", culture));
     }

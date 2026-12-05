@@ -282,6 +282,18 @@ public sealed class AiTests : IDisposable
     }
 
     [Fact]
+    public void MaskedHidesMiddleCharactersAndShortKeys()
+    {
+        var masked = AIKey.Masked("sk-1234567890abcdefc72e");
+        Assert.Equal("sk-••••••••••••c72e", masked);
+        Assert.DoesNotContain("123456", masked);
+
+        Assert.Equal(AIKey.Masked("sk-1234567890c72e"), masked);
+        Assert.Equal("••••••••••••", AIKey.Masked("1234567890"));
+        Assert.Equal("••••••••••••", AIKey.Masked("abc"));
+    }
+
+    [Fact]
     public void GeminiPresetAndManualTriggerDefaultsAreConsistent()
     {
         var gemini = ProviderPreset.Find("gemini");

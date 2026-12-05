@@ -45,11 +45,12 @@ public sealed record CliDetectedItem(CliBridgePreset Preset, string? ResolvedPat
 public sealed record CliTestResult(bool Success, string Message, long ElapsedMs);
 
 /// Universal local AI CLI bridge: supports Antigravity (agy), OpenAI Codex,
-/// Google Gemini CLI, Claude Code CLI, and any custom local command without requiring paid HTTP API keys.
+/// Claude Code CLI, and any custom local command without requiring paid HTTP API keys.
 public static class CliBridge
 {
     private static readonly string[] WindowsExecExtensions = [".exe", ".cmd", ".bat", ".com"];
     private static readonly string[] ScriptExtensions = [".js", ".mjs", ".cjs", ".ps1"];
+    private static readonly string[] RemovedPresets = ["workbuddy", "gemini"];
 
     public static readonly CliBridgePreset[] Presets =
     [
@@ -65,12 +66,6 @@ public static class CliBridge
             "复用本机 ChatGPT Plus / Pro 订阅（codex），无需单独买 API。",
             ["codex.exe", "codex.cmd", "codex.bat"],
             "npm i -g @openai/codex && codex"),
-        new("gemini", "Google Gemini CLI", "gemini",
-            "-p \"请严格按标准输入中的任务要求输出严格 JSON，不要调用任何工具。\"",
-            CliInputMode.Stdin, "-m",
-            "复用 Google 账号 Gemini 免费/订阅额度（gemini）。",
-            ["gemini.exe", "gemini.cmd", "gemini.bat"],
-            "npm i -g @google/gemini-cli && gemini"),
         new("claude", "Claude Code CLI", "claude",
             "-p --output-format text",
             CliInputMode.Stdin, "--model",
@@ -101,7 +96,7 @@ public static class CliBridge
     /// saved by older versions (e.g. `...\npm\claude` -> `...\npm\claude.cmd`).
     public static bool TryAutoConfigure(AppSettings settings)
     {
-        if (string.Equals(settings.CliNotesPreset, "workbuddy", StringComparison.OrdinalIgnoreCase))
+        if (RemovedPresets.Any(id => string.Equals(settings.CliNotesPreset, id, StringComparison.OrdinalIgnoreCase)))
         {
             var hit = DetectInstalled().FirstOrDefault(d => d.Installed);
             if (hit != null)
@@ -430,7 +425,7 @@ public static class CliBridge
                 throw new InvalidOperationException("未配置本地 CLI 可执行文件。");
 
             // Prevent agentic CLIs from spawning shell sub-processes or tool calls.
-            var effectivePrompt = config.PresetId is "agy" or "codex" or "gemini" or "claude"
+            var effectivePrompt = config.PresetId is "agy" or "codex" or "claude"
                 ? "IMPORTANT: Do NOT invoke any shell commands, tools, or file readers. Output the requested JSON text directly.\n\n" + prompt
                 : prompt;
 

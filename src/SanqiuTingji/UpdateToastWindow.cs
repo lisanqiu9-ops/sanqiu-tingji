@@ -62,6 +62,7 @@ public sealed class UpdateToastWindow : Window
         Width = 368;
         WindowStartupLocation = WindowStartupLocation.Manual;
         FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI");
+        Icon = Icons.Mark(64, false);
 
         var ink = new SolidColorBrush(Color.FromRgb(0x1E, 0x22, 0x35));
         var bodyInk = new SolidColorBrush(Color.FromRgb(0x3E, 0x45, 0x57));
