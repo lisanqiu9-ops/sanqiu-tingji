@@ -223,7 +223,7 @@ public static class NotesPrompt
             p.Append("- terms: at most 10 in total, replacing less useful ones rather than adding: first names the transcript misspells (heard), then the people, places and jargon a reader would not know. Leave out what everyone knows unless it was misheard. name is the correct spelling in the transcript's language; heard lists only the wrong forms the transcript used; note is a few words.\n");
         p.Append($"- Write the meeting title and every summary, title, point, branch and item in {language}, even when the transcript is in another language. Only term names keep the transcript's spelling.\n");
         p.Append("- Write about what was said, never about the transcript or recognition quality.\n");
-        p.Append("- Use empty arrays when there is nothing. No markdown, no text outside the JSON.");
+        p.Append("- Use empty arrays when there is nothing. No markdown, no text outside the JSON; output compact minified JSON without extra indentation.");
         return p.ToString();
     }
 
@@ -516,10 +516,14 @@ public sealed class NotesEngine
             var lang = Language();
             var names = SpeakerLabels.Names(new Session { Lines = lines, VoiceNames = session.VoiceNames, VoiceGuesses = session.VoiceGuesses });
             var started = DateTime.Now;
-            var preset = ai.Current?.Info;
-            var primaryBudget = final ? Math.Max(NotesBatch.MaxPromptChars, preset?.NotesPromptChars ?? NotesBatch.MaxPromptChars) : NotesBatch.MaxPromptChars;
-            var primaryMaxTokens = final ? Math.Max(6000, preset?.NotesMaxTokens ?? 6000) : 6000;
-            var primaryTimeout = primaryBudget > NotesBatch.MaxPromptChars ? TimeSpan.FromSeconds(150) : TimeSpan.FromSeconds(90);
+            var current = ai.Current;
+            var preset = current?.Info;
+            var modelName = current?.Model;
+            var primaryBudget = final
+                ? Math.Max(NotesBatch.MaxPromptChars, preset?.ResolveNotesPromptChars(modelName) ?? NotesBatch.MaxPromptChars)
+                : NotesBatch.MaxPromptChars;
+            var allowThinking = final;
+            var baseTimeout = final ? TimeSpan.FromSeconds(360) : TimeSpan.FromSeconds(90);
             // Rough upper bound to avoid constructing a multi-megabyte prompt before checking exact Length.
             var estimate = lines.Skip(Math.Max(0, from - 2)).Sum(l => (long)l.Src.Length + 28)
                 + (final ? 0 : JsonSerializer.Serialize(based, Json.Options).Length);
@@ -528,28 +532,65 @@ public sealed class NotesEngine
             var glossary = mine.Count == 0 ? ""
                 : "\n\nThe user's glossary — always write these exactly so; a word that sounds like one of them is that word: " + string.Join("; ", mine);
 
-            async Task<MeetingNotes?> RunWithBudgetAsync(int budget, int maxTokens, TimeSpan timeout)
+            async Task<string> CallChatAsync(string text, int? maxTokens, bool jsonMode)
+            {
+                var instruction = $"Update the notes. Write them in {lang}.";
+                try
+                {
+                    return await ai.Chat(text, instruction, AiClient.Priority.Notes,
+                        json: jsonMode, maxTokens: maxTokens, timeout: baseTimeout, ct: ct, allowThinking: allowThinking);
+                }
+                catch (AiException e) when (final && e.Failure == AiFailure.EmptyReply && jsonMode)
+                {
+                    // Some providers/models blank out response_format=json_object replies when reasoning emits prose;
+                    // retry once with plain prompt-enforced JSON so native model capability is preserved.
+                    Log.Debug("notes: empty reply in json_object mode, retrying once without response_format");
+                    return await ai.Chat(text, instruction, AiClient.Priority.Notes,
+                        json: false, maxTokens: maxTokens, timeout: baseTimeout, ct: ct, allowThinking: allowThinking);
+                }
+                catch (AiException e) when (final && e.Failure == AiFailure.Truncated && maxTokens == null)
+                {
+                    // The server applied a small default output cap when max_tokens was omitted; query the model's
+                    // declared max_output_tokens from GET /models (or preset fallback) and retry once.
+                    var declared = await ai.QueryModelMaxOutputTokensAsync(ct);
+                    var retryMax = declared ?? preset?.ResolveFallbackMaxTokens(modelName) ?? 32768;
+                    Log.Debug($"notes: truncated with server default max_tokens, retrying once with maxTokens={retryMax} (fromModels={declared.HasValue})");
+                    onProgress?.Invoke("纪要较长，正在按模型最大输出上限重试…");
+                    try
+                    {
+                        return await ai.Chat(text, instruction, AiClient.Priority.Notes,
+                            json: jsonMode, maxTokens: retryMax, timeout: baseTimeout, ct: ct, allowThinking: allowThinking);
+                    }
+                    catch (AiException retryErr) when (retryErr.Failure == AiFailure.Http && retryErr.Code is 400 or 413 or 422)
+                    {
+                        Log.Debug($"notes: explicit maxTokens={retryMax} rejected with HTTP {retryErr.Code}");
+                        throw e;
+                    }
+                }
+            }
+
+            int? lastSinglePromptLen = null;
+            async Task<MeetingNotes?> RunWithBudgetAsync(int budget, int? maxTokens, bool jsonMode)
             {
                 var prompt = estimate <= budget * 2L
                     ? NotesPrompt.Build(based, lines, from, lang, final, names, template, session.StartedAt, ct: ct) + glossary : null;
                 if (prompt == null || prompt.Length > budget)
                 {
+                    lastSinglePromptLen = null;
                     onProgress?.Invoke("正在分段整理长会议…");
                     return await NotesBatch.Generate(lines, lang, names, template, session.StartedAt,
-                        p => ai.Chat(p, $"Update the notes. Write them in {lang}.",
-                            AiClient.Priority.Notes, json: true, maxTokens: maxTokens, timeout: timeout, ct: ct),
-                        finalChat: p => ai.Chat(p, $"Update the notes. Write them in {lang}.",
-                            AiClient.Priority.Notes, json: true, maxTokens: maxTokens, timeout: timeout, ct: ct),
+                        p => CallChatAsync(p, maxTokens, jsonMode),
+                        finalChat: p => CallChatAsync(p, maxTokens, jsonMode),
                         ct: ct, glossary: glossary, maxPromptChars: budget, onProgress: onProgress);
                 }
+                lastSinglePromptLen = prompt.Length;
                 onProgress?.Invoke("正在等待云端 API 返回纪要…");
                 var lineTimes = lines.Select(l => l.T).ToList();
                 var startT = lines.FirstOrDefault()?.T ?? 0;
                 for (var attempt = 1; attempt <= (final ? 2 : 1); attempt++)
                 {
                     ct.ThrowIfCancellationRequested();
-                    var raw = await ai.Chat(prompt, $"Update the notes. Write them in {lang}.", AiClient.Priority.Notes,
-                        json: true, maxTokens: maxTokens, timeout: timeout, ct: ct);
+                    var raw = await CallChatAsync(prompt, maxTokens, jsonMode);
                     var parsed = NotesPrompt.Parse(NotesBatch.CompactJson(raw), lineTimes, startT, template)
                                  ?? NotesPrompt.Parse(raw, lineTimes, startT, template);
                     if (parsed == null) throw new AiException(AiFailure.Parse);
@@ -559,16 +600,44 @@ public sealed class NotesEngine
                 return null;
             }
 
-            MeetingNotes? next;
-            try
+            // Final notes run unbounded (max_tokens omitted, native thinking preserved) so the model follows
+            // the template specification at full capability. Live incremental updates stay lightweight (24K/6K).
+            int? initialMaxTokens = final ? null : 6000;
+            MeetingNotes? next = null;
+            var budgetTiers = new List<int> { primaryBudget };
+            if (primaryBudget > 64000) budgetTiers.Add(64000);
+            if (primaryBudget > NotesBatch.MaxPromptChars) budgetTiers.Add(NotesBatch.MaxPromptChars);
+
+            for (var t = 0; t < budgetTiers.Count; t++)
             {
-                next = await RunWithBudgetAsync(primaryBudget, primaryMaxTokens, primaryTimeout);
-            }
-            catch (AiException e) when (e.Failure == AiFailure.Http && e.Code is 400 or 413
-                                        && (primaryBudget > NotesBatch.MaxPromptChars || primaryMaxTokens > 6000))
-            {
-                Log.Debug($"notes: HTTP {e.Code} with budget={primaryBudget}/tokens={primaryMaxTokens}, falling back to {NotesBatch.MaxPromptChars}/6000");
-                next = await RunWithBudgetAsync(NotesBatch.MaxPromptChars, 6000, TimeSpan.FromSeconds(90));
+                var tierBudget = budgetTiers[t];
+                try
+                {
+                    next = await RunWithBudgetAsync(tierBudget, initialMaxTokens, jsonMode: true);
+                    break;
+                }
+                catch (AiException e) when (final && e.Failure == AiFailure.Http && e.Code is 400 or 413 or 422)
+                {
+                    // Skip redundant larger tiers that would send the exact same single-pass prompt length.
+                    while (t + 1 < budgetTiers.Count && lastSinglePromptLen is { } sentLen && budgetTiers[t + 1] >= sentLen)
+                        t++;
+
+                    if (t + 1 < budgetTiers.Count)
+                    {
+                        Log.Debug($"notes: HTTP {e.Code} at budget={tierBudget}, stepping down to {budgetTiers[t + 1]}");
+                        continue;
+                    }
+                    // Legacy gateway fallback: some older OpenAI-compatible proxies reject requests without max_tokens
+                    // or reject response_format=json_object during thinking.
+                    if (e.Code is 400 or 422 && initialMaxTokens == null)
+                    {
+                        var compatTokens = await ai.QueryModelMaxOutputTokensAsync(ct) ?? preset?.NotesMaxTokens ?? 8192;
+                        Log.Debug($"notes: HTTP {e.Code} with unbounded request, retrying compatibility mode (maxTokens={compatTokens}, jsonMode=false)");
+                        next = await RunWithBudgetAsync(tierBudget, compatTokens, jsonMode: false);
+                        break;
+                    }
+                    throw;
+                }
             }
             ct.ThrowIfCancellationRequested();
             if (next == null)
@@ -626,7 +695,7 @@ public sealed class NotesEngine
                 AiFailure.NoKey => "尚未配置云端 API Key。",
                 AiFailure.RateLimited => "云端 API 触发限流，请稍后再试。",
                 AiFailure.EmptyReply => "云端模型未返回纪要正文，请检查模型设置或更换模型后再试。",
-                AiFailure.Truncated => "云端模型的纪要回复已被截断，请选择输出上限更高的模型后再试。",
+                AiFailure.Truncated => "云端纪要输出过长被截断，已保留原纪要；可重试或换用更精简的模板。",
                 AiFailure.Parse => "云端纪要格式或内容不符合要求，未能整理为有效纪要。",
                 AiFailure.Timeout => "云端 API 请求超时，请稍后再试。",
                 AiFailure.Network => "未能连接云端 API，请检查网络和服务地址。",

@@ -394,7 +394,7 @@ public sealed class NotesBatchIntegrationTests : IDisposable
 
     private readonly RecordingHandler recorder = new();
     private readonly HttpClient http;
-    private readonly List<int> tokenLimits = [];
+    private readonly List<int?> tokenLimits = [];
     private int active;
     private int peak;
     private TaskCompletionSource? firstPair;
@@ -438,7 +438,7 @@ public sealed class NotesBatchIntegrationTests : IDisposable
         {
             first = prompts.Count == 0;
             prompts.Add(prompt);
-            tokenLimits.Add(body["max_tokens"]!.GetValue<int>());
+            tokenLimits.Add(body["max_tokens"]?.GetValue<int>());
             peak = Math.Max(peak, current);
             if (current >= 2) firstPair?.TrySetResult();
         }
@@ -490,9 +490,8 @@ public sealed class NotesBatchIntegrationTests : IDisposable
         Assert.True(starts.Length >= 5 && starts.Length == prompts.Count, details);
         for (var i = 0; i < gaps.Length; i++)
             Assert.True(gaps[i] >= minimum, $"Send #{i + 1} → #{i + 2} too close: {details}");
-        // Every part has room for its whole reply: at 2000 tokens a 4500-character Chinese reply was
-        // cut off mid-JSON and every part failed (issue #4). The prompt still asks for 4500 characters.
-        Assert.All(tokenLimits, n => Assert.Equal(6000, n));
+        // Final notes omit max_tokens so the model is never artificially truncated below its native capability.
+        Assert.All(tokenLimits, n => Assert.Null(n));
         Assert.All(prompts.Take(prompts.Count - 1), p => Assert.Contains("under 4500 characters", p));
     }
 
@@ -596,20 +595,20 @@ public sealed class NotesBatchIntegrationTests : IDisposable
         Assert.Equal(final, engine.Notes.Final);
     }
 
-    private sealed class StubHandler(Func<string, int, (System.Net.HttpStatusCode Code, string Body)> handle) : HttpMessageHandler
+    private sealed class StubHandler(Func<HttpRequestMessage, System.Text.Json.Nodes.JsonObject?, (System.Net.HttpStatusCode Code, string Body)> handle) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
-            var node = System.Text.Json.Nodes.JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct))!;
-            var prompt = node["messages"]![0]!["content"]!.GetValue<string>();
-            var maxTok = node["max_tokens"]!.GetValue<int>();
-            var (code, body) = handle(prompt, maxTok);
+            System.Text.Json.Nodes.JsonObject? bodyObj = null;
+            if (request.Content != null)
+                bodyObj = System.Text.Json.Nodes.JsonNode.Parse(await request.Content.ReadAsStringAsync(ct)) as System.Text.Json.Nodes.JsonObject;
+            var (code, body) = handle(request, bodyObj);
             return new HttpResponseMessage(code) { Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json") };
         }
     }
 
     [Fact]
-    public async Task DeepSeekPresetUsesSinglePassForOneHourMeetingAndFallsBackOnHttp400()
+    public async Task DeepSeekPresetRunsUnboundedWithNativeThinkingAndFallsBackOnHttp400()
     {
         var store = new SessionStore(Path.Combine(folder, "sessions-ds"));
         var session = store.Begin();
@@ -619,13 +618,19 @@ public sealed class NotesBatchIntegrationTests : IDisposable
             .ToList();
         var provider = new AiProvider { Preset = "deepseek", BaseUrl = "http://localhost/v1", Model = "deepseek-v4-pro" };
         AIKey.Save(provider.Id, "test-key");
-        var seen = new List<(int Len, int MaxTokens)>();
+        var seen = new List<(int Len, int? MaxTokens, bool HasThinkingParam, bool JsonMode)>();
         var rejectLarge = false;
         const string okJson = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"title\\\":\\\"台区源荷预测\\\",\\\"summary\\\":\\\"明确15分钟光伏功率预测与台区预警口径。\\\",\\\"topics\\\":[{\\\"start\\\":0,\\\"title\\\":\\\"预测口径\\\",\\\"summary\\\":\\\"统一功率维度。\\\",\\\"points\\\":[{\\\"text\\\":\\\"采用15分钟粒度\\\",\\\"evidence\\\":[\\\"L1\\\"]}],\\\"evidence\\\":[\\\"L1\\\"]}]}\"}}]}";
-        using var stubHttp = new HttpClient(new StubHandler((p, maxTok) =>
+        using var stubHttp = new HttpClient(new StubHandler((req, node) =>
         {
-            lock (seen) seen.Add((p.Length, maxTok));
-            if (rejectLarge && (p.Length > NotesBatch.MaxPromptChars || maxTok > 6000))
+            if (req.Method == HttpMethod.Get)
+                return (System.Net.HttpStatusCode.NotFound, "{}");
+            var prompt = node!["messages"]![0]!["content"]!.GetValue<string>();
+            var maxTok = node["max_tokens"]?.GetValue<int>();
+            var hasThinking = node.ContainsKey("thinking");
+            var jsonMode = node.ContainsKey("response_format");
+            lock (seen) seen.Add((prompt.Length, maxTok, hasThinking, jsonMode));
+            if (rejectLarge && prompt.Length > NotesBatch.MaxPromptChars)
                 return (System.Net.HttpStatusCode.BadRequest, "{\"error\":\"context_length_exceeded\"}");
             return (System.Net.HttpStatusCode.OK, okJson);
         }));
@@ -634,24 +639,112 @@ public sealed class NotesBatchIntegrationTests : IDisposable
         var engine = new NotesEngine(dsClient, store) { Language = () => "Simplified Chinese" };
         var detailed = NoteTemplates.Find("detailed", []);
 
-        // 1. Default 64K budget handles the entire 60-minute meeting in a single coherent request.
+        // 1. Final notes do not cap max_tokens or disable native thinking.
         var res1 = await engine.Update(session.Id, final: true, CancellationToken.None, selectedTemplate: detailed);
         Assert.True(res1.Success, res1.Message);
         var single = Assert.Single(seen);
         Assert.InRange(single.Len, 40000, 64000);
-        Assert.Equal(8192, single.MaxTokens);
+        Assert.Null(single.MaxTokens);
+        Assert.False(single.HasThinkingParam);
+        Assert.True(single.JsonMode);
 
-        // 2. If a smaller model rejects the large request with HTTP 400, it seamlessly falls back to 24K chunking.
+        // Live incremental notes stay lightweight (thinking disabled, 6000 max_tokens).
+        seen.Clear();
+        session.Lines = [new() { Id = "l0", T = 10, Voice = 1, Src = "简短讨论一下光伏预测。" }];
+        await engine.Update(session.Id, final: false, CancellationToken.None, selectedTemplate: detailed);
+        var live = Assert.Single(seen);
+        Assert.Equal(6000, live.MaxTokens);
+        Assert.True(live.HasThinkingParam);
+
+        // 2. If a smaller model rejects >24K context with HTTP 400, redundant 64K tier is skipped straight to 24K chunking (still unbounded max_tokens).
+        session.Lines = Enumerable.Range(0, 1291)
+            .Select(i => new TranscriptLine { Id = $"l{i}", T = i * 2.8, Voice = i % 4 + 1, Src = $"讨论第{i + 1}条光伏功率预测与台区聚合规则。" })
+            .ToList();
         seen.Clear();
         rejectLarge = true;
         var res2 = await engine.Update(session.Id, final: true, CancellationToken.None, selectedTemplate: detailed);
         Assert.True(res2.Success, res2.Message);
-        Assert.True(seen.Count >= 4); // 1 rejected 64K + chunked leaves + merge
+        Assert.True(seen[0].Len > NotesBatch.MaxPromptChars);
+        Assert.True(seen.Count >= 4);
         Assert.All(seen.Skip(1), s =>
         {
             Assert.True(s.Len <= NotesBatch.MaxPromptChars, $"Fallback exceeded 24K: {s.Len}");
-            Assert.Equal(6000, s.MaxTokens);
+            Assert.Null(s.MaxTokens);
         });
+    }
+
+    [Fact]
+    public async Task TruncatedUnboundedNotesQueriesModelsMetadataAndRetriesWithDeclaredMax()
+    {
+        var store = new SessionStore(Path.Combine(folder, "sessions-boost"));
+        var session = store.Begin();
+        session.Lines = [new() { Id = "l1", T = 10, Voice = 1, Src = "讨论分布式光伏15分钟功率预测方案。" }];
+        var provider = new AiProvider { Preset = "deepseek", BaseUrl = "http://localhost/v1", Model = "deepseek-v4-pro" };
+        AIKey.Save(provider.Id, "test-key");
+        var seenTokens = new List<int?>();
+        const string modelsJson = "{\"data\":[{\"id\":\"deepseek-v4-pro\",\"context_window\":1048576,\"max_output_tokens\":393216}]}";
+        const string truncJson = "{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":\"{\\\"title\\\":\\\"截断\"}}]}";
+        const string okJson = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"title\\\":\\\"光伏预测方案\\\",\\\"summary\\\":\\\"确定15分钟功率预测方案。\\\"}\"}}]}";
+        using var stubHttp = new HttpClient(new StubHandler((req, node) =>
+        {
+            if (req.Method == HttpMethod.Get && req.RequestUri!.AbsolutePath.EndsWith("/models"))
+                return (System.Net.HttpStatusCode.OK, modelsJson);
+            var maxTok = node!["max_tokens"]?.GetValue<int>();
+            seenTokens.Add(maxTok);
+            return (System.Net.HttpStatusCode.OK, maxTok == null ? truncJson : okJson);
+        }));
+        var dsClient = new AiClient(stubHttp) { Provider = () => provider };
+        dsClient.Refresh();
+        var engine = new NotesEngine(dsClient, store) { Language = () => "Simplified Chinese" };
+
+        var res = await engine.Update(session.Id, final: true, CancellationToken.None, selectedTemplate: NoteTemplates.Find("detailed", []));
+        Assert.True(res.Success, res.Message);
+        Assert.Equal([null, 393216], seenTokens);
+        Assert.Equal("光伏预测方案", res.Notes?.Title);
+    }
+
+    [Fact]
+    public async Task EmptyReplyInJsonModeRetriesWithoutResponseFormat()
+    {
+        var store = new SessionStore(Path.Combine(folder, "sessions-empty-json"));
+        var session = store.Begin();
+        session.Lines = [new() { Id = "l1", T = 10, Voice = 1, Src = "讨论配变重过载预警方案。" }];
+        var provider = new AiProvider { Preset = "deepseek", BaseUrl = "http://localhost/v1", Model = "deepseek-v4-pro" };
+        AIKey.Save(provider.Id, "test-key");
+        var seenJsonModes = new List<bool>();
+        const string emptyJson = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"   \",\"reasoning_content\":\"thinking...\"}}]}";
+        const string fencedOk = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"```json\\n{\\\"title\\\":\\\"预警方案\\\",\\\"summary\\\":\\\"聚焦配变重过载预警。\\\"}\\n```\",\"reasoning_content\":\"thinking...\"}}]}";
+        using var stubHttp = new HttpClient(new StubHandler((_, node) =>
+        {
+            var jsonMode = node!.ContainsKey("response_format");
+            seenJsonModes.Add(jsonMode);
+            return (System.Net.HttpStatusCode.OK, jsonMode ? emptyJson : fencedOk);
+        }));
+        var dsClient = new AiClient(stubHttp) { Provider = () => provider };
+        dsClient.Refresh();
+        var engine = new NotesEngine(dsClient, store) { Language = () => "Simplified Chinese" };
+
+        var res = await engine.Update(session.Id, final: true, CancellationToken.None, selectedTemplate: NoteTemplates.Find("detailed", []));
+        Assert.True(res.Success, res.Message);
+        Assert.Equal([true, false], seenJsonModes);
+        Assert.Equal("预警方案", res.Notes?.Title);
+    }
+
+    [Fact]
+    public async Task LargeCloudBatchDoesNotImposeArtificialCharacterCapInPrompt()
+    {
+        var lines = Enumerable.Range(0, 2600)
+            .Select(i => new TranscriptLine { T = i * 3, Voice = 1, Src = $"讨论第{i + 1}条：分布式光伏与台区负荷预测按小时与15分钟统一口径。" })
+            .ToList();
+        var promptsSeen = new ConcurrentBag<string>();
+        await NotesBatch.Generate(lines, "Simplified Chinese", null, NoteTemplates.Find("detailed", []),
+            DateTime.UtcNow, p =>
+            {
+                promptsSeen.Add(p);
+                return Task.FromResult("{\"title\":\"测试\",\"summary\":\"按模板完整总结。\"}");
+            }, maxPromptChars: 100000);
+        Assert.True(promptsSeen.Count >= 2);
+        Assert.All(promptsSeen, p => Assert.DoesNotContain("hard limit", p));
     }
 }
 

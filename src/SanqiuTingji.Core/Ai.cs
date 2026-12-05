@@ -183,18 +183,67 @@ public sealed class AiClient
 
     private static Uri BaseOf(AiProvider p) => new(p.Info.NormalizeBaseUrl(p.BaseUrl) + "/");
 
-    private static JsonObject Body(AiProvider p, JsonArray messages, int maxTokens, bool json = false, double temperature = 0.2)
+    private readonly Dictionary<string, int?> maxOutputCache = new(StringComparer.OrdinalIgnoreCase);
+
+    /// Best-effort read of the active model's server-declared max output tokens from GET /models.
+    /// Called only on demand when an unbounded request still hits finish_reason="length".
+    internal async Task<int?> QueryModelMaxOutputTokensAsync(CancellationToken ct = default)
+    {
+        if (Current is not { } p) return null;
+        var cacheKey = $"{BaseOf(p)}|{p.Model}";
+        lock (maxOutputCache)
+        {
+            if (maxOutputCache.TryGetValue(cacheKey, out var cached)) return cached;
+        }
+        int? found = null;
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, new Uri(BaseOf(p), "models"));
+            if (AIKey.Read(p.Id) is { } key) req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(10));
+            using var resp = await http.SendAsync(req, cts.Token);
+            if (resp.IsSuccessStatusCode)
+            {
+                var root = JsonNode.Parse(await resp.Content.ReadAsStringAsync(cts.Token));
+                var items = root?["data"] as JsonArray ?? root?["models"] as JsonArray;
+                var match = items?.OfType<JsonObject>().FirstOrDefault(m =>
+                    string.Equals(m["id"]?.GetValue<string>() ?? m["name"]?.GetValue<string>(), p.Model, StringComparison.OrdinalIgnoreCase));
+                found = TryPositiveInt(match?["max_output_tokens"])
+                        ?? TryPositiveInt(match?["max_completion_tokens"])
+                        ?? TryPositiveInt(match?["output_token_limit"])
+                        ?? TryPositiveInt(match?["top_provider"]?["max_completion_tokens"]);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { /* Endpoint may omit /models metadata; callers fall back cleanly. */ }
+
+        lock (maxOutputCache) maxOutputCache[cacheKey] = found;
+        return found;
+    }
+
+    private static int? TryPositiveInt(JsonNode? node)
+    {
+        if (node is not JsonValue jv) return null;
+        if (jv.TryGetValue<int>(out var i) && i > 0) return i;
+        if (jv.TryGetValue<long>(out var l) && l is > 0 and <= int.MaxValue) return (int)l;
+        return null;
+    }
+
+    private static JsonObject Body(AiProvider p, JsonArray messages, int? maxTokens, bool json = false, double temperature = 0.2, bool allowThinking = false)
     {
         var body = new JsonObject
         {
             ["model"] = p.Model,
             ["messages"] = messages,
-            ["max_tokens"] = maxTokens,
             ["temperature"] = temperature,
             ["stream"] = false,
         };
-        // Only the parameters this platform knows: others reject what they don't.
-        if (p.Info.RequestExtras(p.Model, json) is { } extras)
+        // Omit max_tokens when null so the model uses its native output limit instead of an artificial cap.
+        if (maxTokens is { } limit) body["max_tokens"] = limit;
+        // Disable thinking only for low-latency calls (live translation, speaker guess, live incremental notes).
+        // Final post-meeting summaries keep the model's native thinking capability intact.
+        if (!allowThinking && p.Info.RequestExtras(p.Model, json) is { } extras)
             foreach (var (k, v) in extras) body[k] = v?.DeepClone();
         if (json) body["response_format"] = new JsonObject { ["type"] = "json_object" };
         return body;
@@ -203,15 +252,18 @@ public sealed class AiClient
     /// One chat completion. `content` goes in the system message, `instruction` is the fixed user
     /// message. Notes retry 429s with backoff; translation and speak-back fail fast so the caller can
     /// fall back to another translator.
+    /// `maxTokens`: pass null to omit the field and let the model run without an artificial output cap.
+    /// `allowThinking`: pass true for final post-meeting notes so reasoning models use their full capability.
     /// `temperature`: 0 for a judgement that should not change from one call to the next.
     public async Task<string> Chat(string content, string instruction, Priority priority, bool json = false,
-        int maxTokens = 1024, TimeSpan? timeout = null, CancellationToken ct = default, double temperature = 0.2)
+        int? maxTokens = 1024, TimeSpan? timeout = null, CancellationToken ct = default, double temperature = 0.2,
+        bool allowThinking = false)
     {
         if (Current is not { } p || !HasKey) throw new AiException(AiFailure.NoKey);
         if (State == KeyState.Invalid) throw new AiException(AiFailure.InvalidKey);
         var body = Body(p, new JsonArray(
             new JsonObject { ["role"] = "system", ["content"] = content },
-            new JsonObject { ["role"] = "user", ["content"] = instruction }), maxTokens, json, temperature);
+            new JsonObject { ["role"] = "user", ["content"] = instruction }), maxTokens, json, temperature, allowThinking);
         var attempts = priority == Priority.Notes ? 4 : 1;
         var delay = 1.0;
         for (var attempt = 1; attempt <= attempts; attempt++)
@@ -224,11 +276,11 @@ public sealed class AiClient
                 var message = choice?["message"] as JsonObject ?? throw new AiException(AiFailure.Parse);
                 var finish = choice?["finish_reason"]?.GetValue<string>();
                 var trimmed = StripThinking(message["content"]?.GetValue<string>() ?? "").Trim();
-                if (priority == Priority.Notes && json && (finish == "length" || trimmed.Length == 0))
+                if (priority == Priority.Notes && (json || allowThinking) && (finish == "length" || trimmed.Length == 0))
                 {
                     var failure = finish == "length" ? AiFailure.Truncated : AiFailure.EmptyReply;
                     // Metadata only: never log or substitute the model's reasoning for meeting notes.
-                    Log.Debug($"ai: {p.Preset} notes {failure}, contentChars={trimmed.Length}, reasoningPresent={message["reasoning_content"] != null}");
+                    Log.Debug($"ai: {p.Preset} notes {failure}, contentChars={trimmed.Length}, maxTokens={(maxTokens?.ToString() ?? "unbounded")}, thinking={(allowThinking ? "native" : "off")}, jsonMode={json}, reasoningPresent={message["reasoning_content"] != null}");
                     throw new AiException(failure);
                 }
                 if (p.Info.ChecksHijack && (finish == null || HijackPrefixes.Any(trimmed.StartsWith)))

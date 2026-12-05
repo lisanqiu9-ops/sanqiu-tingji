@@ -11,17 +11,14 @@ internal static class NotesBatch
 {
     internal const int MaxPromptChars = 24000;
     private const int MaxResultChars = 6000;
-    private const int MaxLargePartChars = 19000;
     private const int PartNoteReserve = 220;
     private const string Merge = "\nOrdered partial notes (JSON), earliest first. Merge these into coherent, deduplicated full meeting notes. Preserve original L evidence ids and seconds from the original meeting start, never rebase times. Preserve all template sections, concrete figures, viewpoints, decisions, owners, and deadlines. Stay strictly faithful to the partial notes: do not invent unmentioned facts, workflows, reviews, owners, or exact dates, and do not upgrade an open discussion or proposal into a confirmed decision.\n";
 
     private sealed record Chunk(int StartLine, int EndLine, string Text);
 
-    private static string OutputInstruction(int maxPartChars)
-    {
-        var target = maxPartChars <= MaxResultChars ? 4500 : (int)(maxPartChars * 0.8);
-        return $"\nKeep the entire JSON under {target} characters (hard limit {maxPartChars}), output compact minified JSON without extra indentation or line breaks, and retain every template section, concrete facts, figures, decisions, owners, deadlines, and original evidence ids.\n";
-    }
+    private static string OutputInstruction(bool largeBudget) => largeBudget
+        ? "\nSummarize this segment thoroughly according to the template specification. Retain every template section, concrete facts, figures, viewpoints, decisions, owners, deadlines, and original evidence ids. Output compact minified JSON without extra indentation or line breaks.\n"
+        : "\nKeep the entire JSON under 4500 characters (hard limit 6000), output compact minified JSON without extra indentation or line breaks, and retain every template section, concrete facts, figures, decisions, owners, deadlines, and original evidence ids.\n";
 
     internal static async Task<MeetingNotes> Generate(
         IReadOnlyList<TranscriptLine> lines,
@@ -38,28 +35,25 @@ internal static class NotesBatch
     {
         ct.ThrowIfCancellationRequested();
         var budget = Math.Max(MaxPromptChars, maxPromptChars);
+        var largeBudget = budget > MaxPromptChars;
         var numbers = SpeakerLabels.Numbers(lines);
         var suffix = string.IsNullOrEmpty(glossary) ? "" : glossary;
         var promptHead = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, true, names, template, start, "", numbers, ct);
-        var maxPartChars = MaxResultChars;
-        var output = OutputInstruction(maxPartChars);
+        var output = OutputInstruction(largeBudget);
         var overhead = Math.Max(Merge.Length, PartNoteReserve);
 
         // Two maximum-size child replies (plus "\n\n" separator) must fit at every reduction level.
         var capacity = budget - promptHead.Length - output.Length - suffix.Length - overhead;
-        if (budget > MaxPromptChars && capacity > 2 * MaxResultChars + 2)
+        if (capacity < 2 * MaxResultChars + 2 && suffix.Length > 0)
         {
-            maxPartChars = Math.Clamp((capacity - 2) / 3, MaxResultChars, MaxLargePartChars);
-            output = OutputInstruction(maxPartChars);
-            capacity = budget - promptHead.Length - output.Length - suffix.Length - overhead;
-        }
-        if (capacity < 2 * maxPartChars + 2 && suffix.Length > 0)
-        {
-            var roomForGlossary = budget - promptHead.Length - output.Length - overhead - (2 * maxPartChars + 2);
+            var roomForGlossary = budget - promptHead.Length - output.Length - overhead - (2 * MaxResultChars + 2);
             suffix = roomForGlossary > 64 ? suffix[..roomForGlossary] : "";
             capacity = budget - promptHead.Length - output.Length - suffix.Length - overhead;
         }
-        if (capacity < 2 * maxPartChars + 2) throw new AiException(AiFailure.Parse);
+        if (capacity < 2 * MaxResultChars + 2) throw new AiException(AiFailure.Parse);
+        // For large-context cloud models, do not impose an artificial 19K cap: allow the full half-window
+        // so partial summaries follow the template specification freely.
+        var maxPartChars = largeBudget ? Math.Max(MaxResultChars, (capacity - 2) / 2) : MaxResultChars;
 
         var chunks = new List<Chunk>();
         var buffer = new StringBuilder();

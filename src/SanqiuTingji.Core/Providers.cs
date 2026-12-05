@@ -54,15 +54,52 @@ public sealed record ProviderPreset(
         Id == "deepseek" && structured && model.StartsWith("deepseek-v4-", StringComparison.OrdinalIgnoreCase)
             ? ThinkingOff() : Extras?.Invoke();
 
+    private static bool IsHighCapacityDeepSeek(string? model) =>
+        !string.IsNullOrWhiteSpace(model)
+        && (model.StartsWith("deepseek-v4", StringComparison.OrdinalIgnoreCase)
+            || model.Equals("deepseek-flash", StringComparison.OrdinalIgnoreCase)
+            || model.StartsWith("deepseek-reasoner", StringComparison.OrdinalIgnoreCase));
+
+    /// Per-model single-pass prompt budget for final meeting notes. DeepSeek V4 (1M context) and
+    /// Gemini (1M context) handle multi-hour meetings in one pass; 128K+ cloud platforms handle ~2h
+    /// meetings in one pass. NotesEngine steps down automatically on HTTP 400/413/422.
+    public int ResolveNotesPromptChars(string? model)
+    {
+        if (Id == "deepseek" && !string.IsNullOrWhiteSpace(model)
+            && (model.StartsWith("deepseek-v4", StringComparison.OrdinalIgnoreCase)
+                || model.Equals("deepseek-flash", StringComparison.OrdinalIgnoreCase)))
+            return MegaPromptChars;
+        if (Id == "gemini") return MegaPromptChars;
+        return NotesPromptChars;
+    }
+
+    /// Fallback max_tokens used ONLY when an unbounded request (no max_tokens field) either hits a
+    /// low server default (finish_reason="length") without GET /models metadata, or is rejected by
+    /// a legacy gateway that requires max_tokens explicitly.
+    public int ResolveFallbackMaxTokens(string? model)
+    {
+        if (Id == "deepseek" && !string.IsNullOrWhiteSpace(model)
+            && (model.StartsWith("deepseek-v4", StringComparison.OrdinalIgnoreCase)
+                || model.Equals("deepseek-flash", StringComparison.OrdinalIgnoreCase)))
+            return 131072;
+        if (Id == "deepseek" && IsHighCapacityDeepSeek(model)) return 65536;
+        if (Id == "gemini") return 65536;
+        if (NotesPromptChars > NotesBatch.MaxPromptChars) return 32768;
+        return 16384;
+    }
+
     private static JsonObject ThinkingOff() => new() { ["thinking"] = new JsonObject { ["type"] = "disabled" } };
 
-    private const int CloudPromptChars = 64000;
+    private const int CloudPromptChars = 100000;
+    private const int MegaPromptChars = 320000;
     private const int CloudNotesMaxTokens = 8192;
+    private const int WideNotesMaxTokens = 16384;
+    private const int HighNotesMaxTokens = 32768;
 
     // Addresses checked against each platform (all answer /models, 401 without a key); models taken
     // from the platforms' current lists (UCloud's aggregated list mirrors the vendors' names).
     // Modern 128K+ cloud platforms read a full ~1h meeting in one pass instead of fragmenting at 24K;
-    // NotesEngine still falls back to 24K chunking automatically if a smaller model returns HTTP 400/413.
+    // NotesEngine steps down automatically if a smaller model returns HTTP 400/413/422.
     public static readonly ProviderPreset[] All =
     [
         new("deepseek", "DeepSeek", "https://api.deepseek.com/v1", ["deepseek-chat", "deepseek-reasoner"],
@@ -77,32 +114,32 @@ public sealed record ProviderPreset(
             ["doubao-seed-2-1-lite-260915", "doubao-seed-2-1-turbo-260628", "doubao-seed-2-1-pro-260628"],
             "https://console.volcengine.com/ark", ThinkingOff,
             Hint: "也可以填方舟控制台里以 ep- 开头的接入点 ID",
-            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: WideNotesMaxTokens),
         new("moonshot", "Kimi（月之暗面）", "https://api.moonshot.cn/v1", ["kimi-k2.5", "moonshot-v1-32k"],
             "https://platform.moonshot.cn/console/api-keys",
-            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: WideNotesMaxTokens),
         new("zhipu", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", ["glm-4.5-air", "glm-4.5"],
             "https://open.bigmodel.cn/usercenter/apikeys", ThinkingOff,
-            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: WideNotesMaxTokens),
         new("openai", "OpenAI (GPT)", "https://api.openai.com/v1", ["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini"],
             "https://platform.openai.com/api-keys",
             Hint: "支持 GPT-4.1 / GPT-4o 等官方接口，也可点「拉取列表」更新可用模型",
-            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: WideNotesMaxTokens),
         new("gemini", "Google Gemini API", "https://generativelanguage.googleapis.com/v1beta/openai",
             ["gemini-2.5-flash", "gemini-2.5-pro"],
             "https://aistudio.google.com/apikey",
             Hint: "使用 Google AI Studio API Key（OpenAI 兼容接口）",
-            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
+            NotesPromptChars: MegaPromptChars, NotesMaxTokens: HighNotesMaxTokens),
         new("siliconflow", "硅基流动", "https://api.siliconflow.cn/v1", [],
             "https://cloud.siliconflow.cn/account/ak", Hint: "填好 key 后点「拉取列表」"),
         new("ucloud", "UCloud 模型服务（聚合）", "https://api.modelverse.cn/v1",
             ["deepseek-v4.1-flash", "qwen3.7-plus", "glm-5.3-flash", "doubao-seed-2-1-lite-260915"],
             "https://console.ucloud.cn/",
             Hint: "一个 key 可用 DeepSeek、千问、GLM、豆包、Kimi 等多个模型",
-            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: WideNotesMaxTokens),
         new("minimax", "MiniMax", "https://api.minimaxi.com/v1", ["MiniMax-M3", "MiniMax-M2.7"],
             "https://platform.minimaxi.com/",
-            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: WideNotesMaxTokens),
         new("hunyuan", "腾讯混元", "https://api.hunyuan.cloud.tencent.com/v1", ["hunyuan-turbos-latest"],
             "https://console.cloud.tencent.com/hunyuan",
             NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
@@ -112,7 +149,7 @@ public sealed record ProviderPreset(
             "https://chat.ant-ling.com/platform/api", ThinkingOff, Spacing: 0.6),
         new("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", [], "https://openrouter.ai/keys",
             Hint: "填好 key 后点「拉取列表」",
-            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: WideNotesMaxTokens),
         new("ollama", "本地 Ollama", "http://localhost:11434/v1", [], "https://ollama.com/download",
             KeyOptional: true, DefaultApiPath: "/v1",
             Hint: "支持本机或局域网 Ollama。填写 http://localhost:11434 自动补全 /v1；点「拉取列表」选已下载模型。"),
