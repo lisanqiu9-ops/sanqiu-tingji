@@ -1,5 +1,8 @@
 using System.Runtime.ExceptionServices;
 using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace SanqiuTingji;
 
@@ -8,8 +11,17 @@ internal static class NotesBatch
 {
     internal const int MaxPromptChars = 24000;
     private const int MaxResultChars = 6000;
-    private const string Output = "\nKeep the entire JSON under 4500 characters (hard limit 6000), including all keys. Use concise points as needed, retaining every template section, concrete facts, figures, decisions, owners, deadlines, and original evidence ids.\n";
-    private const string Merge = "\nOrdered partial notes (JSON), earliest first. Merge these into coherent, deduplicated full meeting notes. Preserve original L evidence ids and seconds from the original meeting start, never rebase times. Preserve all template sections, key figures, decisions, owners, and deadlines. Stay strictly faithful to the partial notes: do not invent unmentioned facts, workflows, reviews, owners, or exact dates, and do not upgrade an open discussion or proposal into a confirmed decision.\n";
+    private const int MaxLargePartChars = 19000;
+    private const int PartNoteReserve = 220;
+    private const string Merge = "\nOrdered partial notes (JSON), earliest first. Merge these into coherent, deduplicated full meeting notes. Preserve original L evidence ids and seconds from the original meeting start, never rebase times. Preserve all template sections, concrete figures, viewpoints, decisions, owners, and deadlines. Stay strictly faithful to the partial notes: do not invent unmentioned facts, workflows, reviews, owners, or exact dates, and do not upgrade an open discussion or proposal into a confirmed decision.\n";
+
+    private sealed record Chunk(int StartLine, int EndLine, string Text);
+
+    private static string OutputInstruction(int maxPartChars)
+    {
+        var target = maxPartChars <= MaxResultChars ? 4500 : (int)(maxPartChars * 0.8);
+        return $"\nKeep the entire JSON under {target} characters (hard limit {maxPartChars}), output compact minified JSON without extra indentation or line breaks, and retain every template section, concrete facts, figures, decisions, owners, deadlines, and original evidence ids.\n";
+    }
 
     internal static async Task<MeetingNotes> Generate(
         IReadOnlyList<TranscriptLine> lines,
@@ -20,32 +32,53 @@ internal static class NotesBatch
         Func<string, Task<string>> chat,
         Func<string, Task<string>>? finalChat = null,
         CancellationToken ct = default,
-        string glossary = "")
+        string glossary = "",
+        int maxPromptChars = MaxPromptChars,
+        Action<string>? onProgress = null)
     {
         ct.ThrowIfCancellationRequested();
+        var budget = Math.Max(MaxPromptChars, maxPromptChars);
         var numbers = SpeakerLabels.Numbers(lines);
         var suffix = string.IsNullOrEmpty(glossary) ? "" : glossary;
-        var baseSkeleton = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, true, names, template, start, "", numbers, ct) + Output;
-        // Two maximum-size child replies must fit at every reduction level.
-        var capacity = MaxPromptChars - baseSkeleton.Length - suffix.Length - Merge.Length;
-        if (capacity < 2 * MaxResultChars + 2 && suffix.Length > 0)
-        {
-            var roomForGlossary = MaxPromptChars - baseSkeleton.Length - Merge.Length - (2 * MaxResultChars + 2);
-            suffix = roomForGlossary > 64 ? suffix[..roomForGlossary] : "";
-            capacity = MaxPromptChars - baseSkeleton.Length - suffix.Length - Merge.Length;
-        }
-        if (capacity < 2 * MaxResultChars + 2) throw new AiException(AiFailure.Parse);
+        var promptHead = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, true, names, template, start, "", numbers, ct);
+        var maxPartChars = MaxResultChars;
+        var output = OutputInstruction(maxPartChars);
+        var overhead = Math.Max(Merge.Length, PartNoteReserve);
 
-        var chunks = new List<string>();
+        // Two maximum-size child replies (plus "\n\n" separator) must fit at every reduction level.
+        var capacity = budget - promptHead.Length - output.Length - suffix.Length - overhead;
+        if (budget > MaxPromptChars && capacity > 2 * MaxResultChars + 2)
+        {
+            maxPartChars = Math.Clamp((capacity - 2) / 3, MaxResultChars, MaxLargePartChars);
+            output = OutputInstruction(maxPartChars);
+            capacity = budget - promptHead.Length - output.Length - suffix.Length - overhead;
+        }
+        if (capacity < 2 * maxPartChars + 2 && suffix.Length > 0)
+        {
+            var roomForGlossary = budget - promptHead.Length - output.Length - overhead - (2 * maxPartChars + 2);
+            suffix = roomForGlossary > 64 ? suffix[..roomForGlossary] : "";
+            capacity = budget - promptHead.Length - output.Length - suffix.Length - overhead;
+        }
+        if (capacity < 2 * maxPartChars + 2) throw new AiException(AiFailure.Parse);
+
+        var chunks = new List<Chunk>();
         var buffer = new StringBuilder();
+        var chunkStartLine = 1;
+        var chunkEndLine = 1;
+        void FlushChunk()
+        {
+            chunks.Add(new Chunk(chunkStartLine, chunkEndLine, buffer.ToString(0, buffer.Length - 1)));
+            buffer.Clear();
+        }
         for (var i = 0; i < lines.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
             var line = lines[i];
+            var lineNo = i + 1;
             var who = line.Speaker == "me" ? "你" : numbers.TryGetValue(line.Id, out var n)
                 ? names != null && names.TryGetValue(n, out var name) ? name : $"发言人{n}"
                 : numbers.Count == 0 ? "对方" : "未识别";
-            var prefix = $"[L{i + 1} {TranscriptExport.Clock(line.T)} {who}] ";
+            var prefix = $"[L{lineNo} {TranscriptExport.Clock(line.T)} {who}] ";
             if (prefix.Length + 2 >= capacity) throw new AiException(AiFailure.Parse);
             var offset = 0;
             while (true)
@@ -54,31 +87,29 @@ internal static class NotesBatch
                 var room = capacity - buffer.Length - prefix.Length - 1;
                 if (room < 2)
                 {
-                    chunks.Add(buffer.ToString(0, buffer.Length - 1));
-                    buffer.Clear();
+                    FlushChunk();
                     continue;
                 }
+                if (buffer.Length == 0) chunkStartLine = lineNo;
+                chunkEndLine = lineNo;
                 var count = Math.Min(room, line.Src.Length - offset);
                 // Keep UTF-16 surrogate pairs intact across requests.
                 if (count > 0 && offset + count < line.Src.Length && char.IsHighSurrogate(line.Src[offset + count - 1])) count--;
                 buffer.Append(prefix).Append(line.Src, offset, count).Append('\n');
                 offset += count;
-                if (offset < line.Src.Length)
-                {
-                    chunks.Add(buffer.ToString(0, buffer.Length - 1));
-                    buffer.Clear();
-                }
+                if (offset < line.Src.Length) FlushChunk();
                 if (offset >= line.Src.Length) break;
             }
         }
-        if (buffer.Length > 0) chunks.Add(buffer.ToString(0, buffer.Length - 1));
+        if (buffer.Length > 0) FlushChunk();
 
         var times = lines.Select(l => l.T).ToList();
         ExceptionDispatchInfo? failure = null;
 
         async Task<string> Request(string prompt, bool root)
         {
-            if (prompt.Length > MaxPromptChars) throw new AiException(AiFailure.Parse);
+            if (prompt.Length > budget) throw new AiException(AiFailure.Parse);
+            string? bestOversized = null;
             for (var attempt = 0; attempt < 2; attempt++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -88,33 +119,68 @@ internal static class NotesBatch
                     var raw = await (root ? finalChat ?? chat : chat)(prompt);
                     ct.ThrowIfCancellationRequested();
                     if (string.IsNullOrWhiteSpace(raw)) throw new AiException(AiFailure.EmptyReply);
-                    var parsed = NotesPrompt.Parse(raw, times, lines[0].T, template);
-                    if ((root || raw.Length <= MaxResultChars) && parsed != null && NotesPrompt.Written(parsed, language)) return raw;
-                    // Why, without the content: a reply cut off, too long, or in another language.
-                    Log.Debug($"notes: {(root ? "final" : "part")} reply not used ({raw.Length} chars, " +
-                              $"{(parsed == null ? "not notes JSON" : !NotesPrompt.Written(parsed, language) ? "not in " + language : "too long")}, attempt {attempt + 1})");
+                    var compact = CompactJson(raw);
+                    var compactParsed = NotesPrompt.Parse(compact, times, lines[0].T, template);
+                    var parsed = compactParsed ?? NotesPrompt.Parse(raw, times, lines[0].T, template);
+                    var candidate = compactParsed != null ? compact : raw;
+                    if (parsed != null && NotesPrompt.Written(parsed, language))
+                    {
+                        if (root || candidate.Length <= maxPartChars) return candidate;
+                        if (bestOversized == null || candidate.Length < bestOversized.Length)
+                            bestOversized = candidate;
+                        Log.Debug($"notes: part reply oversized ({raw.Length} raw / {candidate.Length} compact chars, limit {maxPartChars}, attempt {attempt + 1})");
+                    }
+                    else
+                    {
+                        // Why, without the content: a reply cut off or in another language.
+                        Log.Debug($"notes: {(root ? "final" : "part")} reply not used ({raw.Length} chars, " +
+                                  $"{(parsed == null ? "not notes JSON" : "not in " + language)}, attempt {attempt + 1})");
+                    }
                 }
                 catch (AiException e) when (attempt == 0 && e.Failure is AiFailure.Timeout or AiFailure.Network or AiFailure.Parse) { }
                 if (attempt == 0) await Task.Delay(250, ct);
             }
+
+            // Never throw away a valid, detailed partial JSON just because it exceeded maxPartChars.
+            if (!root && bestOversized != null)
+            {
+                var condensed = await CondensePartialAsync(bestOversized, maxPartChars, budget, language, times, lines[0].T, template, chat, ct);
+                if (condensed != null) return condensed;
+            }
             throw new AiException(AiFailure.Parse);
         }
 
-        async Task<List<string>> Run(IReadOnlyList<string> inputs, bool merge, bool root)
+        async Task<List<string>> Run(IReadOnlyList<Chunk> inputs, bool merge, bool root, int round)
         {
             var results = new string[inputs.Count];
             // Fixed workers bound both active requests and task allocation for very long meetings.
             var index = -1;
+            var completed = 0;
+            if (!merge && inputs.Count > 1)
+                onProgress?.Invoke($"正在分段整理长会议（0/{inputs.Count} 段）…");
+            else if (merge)
+                onProgress?.Invoke(root ? "正在合并生成完整纪要…" : $"正在合并分段纪要（第 {round} 轮）…");
+
             await Task.WhenAll(Enumerable.Range(0, Math.Min(2, inputs.Count)).Select(async _ =>
             {
                 int i;
                 while (Volatile.Read(ref failure) == null && (i = Interlocked.Increment(ref index)) < inputs.Count)
                 {
                     ct.ThrowIfCancellationRequested();
+                    var item = inputs[i];
                     var prompt = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, true, names, template, start,
-                        merge ? Merge + inputs[i] : inputs[i], numbers, ct);
-                    var fullPrompt = (root ? prompt : prompt + Output) + suffix;
-                    try { results[i] = await Request(fullPrompt, root); }
+                        merge ? Merge + item.Text : item.Text, numbers, ct);
+                    var partNote = !merge && inputs.Count > 1
+                        ? $"\nPart {i + 1} of {inputs.Count} (lines L{item.StartLine}-L{item.EndLine}) of a longer meeting. Capture all concrete facts, decisions, viewpoints, and open issues from this segment.\n"
+                        : "";
+                    var fullPrompt = prompt + partNote + (root ? "" : output) + suffix;
+                    try
+                    {
+                        results[i] = await Request(fullPrompt, root);
+                        var done = Interlocked.Increment(ref completed);
+                        if (!merge && inputs.Count > 1 && done < inputs.Count)
+                            onProgress?.Invoke($"正在分段整理长会议（{done}/{inputs.Count} 段）…");
+                    }
                     catch (Exception ex)
                     {
                         var first = Interlocked.CompareExchange(ref failure, ExceptionDispatchInfo.Capture(ex), null);
@@ -126,18 +192,218 @@ internal static class NotesBatch
             return results.ToList();
         }
 
-        var level = await Run(chunks, false, chunks.Count == 1);
+        var level = await Run(chunks, false, chunks.Count == 1, 0);
+        var mergeRound = 1;
         while (level.Count > 1)
         {
-            var groups = new List<string>();
+            var groups = new List<Chunk>();
             for (var i = 0; i < level.Count; i += 2)
             {
                 ct.ThrowIfCancellationRequested();
-                groups.Add(string.Join("\n", level.Skip(i).Take(2)));
+                groups.Add(new Chunk(0, 0, string.Join("\n\n", level.Skip(i).Take(2))));
             }
-            level = await Run(groups, true, groups.Count == 1);
+            level = await Run(groups, true, groups.Count == 1, mergeRound++);
         }
         ct.ThrowIfCancellationRequested();
         return NotesPrompt.Parse(level[0], times, lines[0].T, template)!;
+    }
+
+    private static async Task<string?> CondensePartialAsync(
+        string oversizedJson,
+        int maxPartChars,
+        int budget,
+        string language,
+        List<double> times,
+        double startTime,
+        NoteTemplate template,
+        Func<string, Task<string>> chat,
+        CancellationToken ct)
+    {
+        var target = (int)(maxPartChars * 0.85);
+        var condensePrompt =
+            $"Tighten the wording of this partial meeting notes JSON so the entire minified JSON is under {target} characters (hard limit {maxPartChars}). " +
+            $"Keep all key facts, figures, topics, decisions, todos, owners, deadlines, template sections, and original L evidence ids. " +
+            $"Do not invent anything. Write in {language}. Output compact JSON only, no markdown or indentation.\n\n" +
+            oversizedJson;
+
+        if (condensePrompt.Length <= budget)
+        {
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                var raw = await chat(condensePrompt);
+                ct.ThrowIfCancellationRequested();
+                if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    var compact = CompactJson(raw);
+                    var parsed = NotesPrompt.Parse(compact, times, startTime, template);
+                    if (parsed != null && NotesPrompt.Written(parsed, language) && compact.Length <= maxPartChars)
+                    {
+                        Log.Debug($"notes: condensed oversized partial {oversizedJson.Length} → {compact.Length} chars");
+                        return compact;
+                    }
+                }
+            }
+            catch (AiException e) when (e.Failure is AiFailure.Timeout or AiFailure.Network or AiFailure.Parse or AiFailure.EmptyReply or AiFailure.Truncated)
+            {
+                /* Fall through to deterministic local trim. */
+            }
+        }
+
+        var trimmed = TrimPartialJsonToFit(oversizedJson, maxPartChars);
+        if (trimmed != null && trimmed.Length <= maxPartChars && NotesPrompt.Parse(trimmed, times, startTime, template) != null)
+        {
+            Log.Debug($"notes: trimmed oversized partial locally {oversizedJson.Length} → {trimmed.Length} chars");
+            return trimmed;
+        }
+        return null;
+    }
+
+    /// Minifies a JSON reply (stripping optional markdown fences, indentation, and \uXXXX Chinese escapes)
+    /// without dropping any semantic content.
+    internal static string CompactJson(string raw)
+    {
+        var extracted = NotesWorkshop.ExtractJsonText(raw);
+        if (string.IsNullOrWhiteSpace(extracted) || extracted[0] != '{') return extracted;
+        try
+        {
+            using var doc = JsonDocument.Parse(extracted);
+            using var ms = new MemoryStream(extracted.Length);
+            using (var writer = new Utf8JsonWriter(ms, new JsonWriterOptions
+            {
+                Indented = false,
+                Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            }))
+            {
+                doc.RootElement.WriteTo(writer);
+            }
+            return Encoding.UTF8.GetString(ms.ToArray());
+        }
+        catch (JsonException)
+        {
+            return extracted;
+        }
+    }
+
+    /// Deterministically shrinks a valid oversized partial notes JSON so it fits the merge budget while
+    /// staying valid JSON and keeping top topics, decisions, and todos intact.
+    internal static string? TrimPartialJsonToFit(string json, int limit)
+    {
+        if (json.Length <= limit) return json;
+        JsonObject? root;
+        try { root = JsonNode.Parse(json) as JsonObject; }
+        catch (JsonException) { return null; }
+        if (root == null) return null;
+
+        var serializerOptions = new JsonSerializerOptions
+        {
+            WriteIndented = false,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        };
+        string Serialize() => root.ToJsonString(serializerOptions);
+
+        // 1. Drop empty arrays and null fields inside nested objects (rebuilt as empty arrays by Parse).
+        PruneNullsAndEmptyFields(root);
+        var current = Serialize();
+        if (current.Length <= limit) return current;
+
+        // 2. Drop optional fishbone diagrams inside topics first (lowest loss for merge).
+        if (root["topics"] is JsonArray topicsForFish)
+        {
+            foreach (var t in topicsForFish.OfType<JsonObject>()) t.Remove("fishbone");
+            current = Serialize();
+            if (current.Length <= limit) return current;
+        }
+
+        // 3. Round-robin trim tail items from the largest non-essential arrays, keeping at least 1 item per array.
+        for (var pass = 0; pass < 200 && current.Length > limit; pass++)
+        {
+            JsonArray? widest = null;
+            foreach (var kv in root)
+            {
+                if (kv.Value is JsonArray arr && arr.Count > 1 && (widest == null || arr.Count > widest.Count))
+                    widest = arr;
+            }
+            if (root["topics"] is JsonArray topicArr)
+            {
+                foreach (var t in topicArr.OfType<JsonObject>())
+                {
+                    if (t["points"] is JsonArray pts && pts.Count > 1 && (widest == null || pts.Count >= widest.Count))
+                        widest = pts;
+                }
+            }
+            if (widest == null) break;
+            widest.RemoveAt(widest.Count - 1);
+            current = Serialize();
+        }
+        if (current.Length <= limit) return current;
+
+        // 4. Shorten the longest string leaf while keeping JSON structure intact.
+        for (var pass = 0; pass < 100 && current.Length > limit; pass++)
+        {
+            if (!ShortenLongestString(root, current.Length - limit + 24)) break;
+            current = Serialize();
+        }
+        return current.Length <= limit ? current : null;
+    }
+
+    private static void PruneNullsAndEmptyFields(JsonNode node)
+    {
+        if (node is JsonObject obj)
+        {
+            var keys = obj.Select(kv => kv.Key).ToList();
+            foreach (var k in keys)
+            {
+                var v = obj[k];
+                if (v == null) { obj.Remove(k); continue; }
+                PruneNullsAndEmptyFields(v);
+                if (v is JsonArray a && a.Count == 0 && k is not ("topics" or "todos" or "conclusions"))
+                    obj.Remove(k);
+                else if (v is JsonValue jv && jv.TryGetValue<string>(out var s) && s.Length == 0 && k != "summary")
+                    obj.Remove(k);
+            }
+        }
+        else if (node is JsonArray arr)
+        {
+            foreach (var item in arr)
+                if (item != null) PruneNullsAndEmptyFields(item);
+        }
+    }
+
+    private static bool ShortenLongestString(JsonNode root, int cut)
+    {
+        JsonObject? bestParent = null;
+        string? bestKey = null;
+        string bestValue = "";
+
+        void Walk(JsonNode n)
+        {
+            if (n is JsonObject obj)
+            {
+                foreach (var kv in obj)
+                {
+                    if (kv.Value is JsonValue jv && jv.TryGetValue<string>(out var s) && s.Length > bestValue.Length && s.Length > 32)
+                    {
+                        bestParent = obj;
+                        bestKey = kv.Key;
+                        bestValue = s;
+                    }
+                    else if (kv.Value != null) Walk(kv.Value);
+                }
+            }
+            else if (n is JsonArray arr)
+            {
+                foreach (var item in arr)
+                    if (item != null) Walk(item);
+            }
+        }
+
+        Walk(root);
+        if (bestParent == null || bestKey == null) return false;
+        var nextLen = Math.Max(24, bestValue.Length - Math.Max(cut, bestValue.Length / 4));
+        if (nextLen >= bestValue.Length) return false;
+        if (nextLen > 0 && char.IsHighSurrogate(bestValue[nextLen - 1])) nextLen--;
+        bestParent[bestKey] = bestValue[..nextLen] + "…";
+        return true;
     }
 }

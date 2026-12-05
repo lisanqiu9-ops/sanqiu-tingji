@@ -519,7 +519,7 @@
                                                    AutomationProperties.LiveSetting="Polite"/>
                                     </Border>
 
-                                    <ScrollViewer x:Name="NotesScroll" VerticalScrollBarVisibility="Auto">
+                                    <ScrollViewer x:Name="NotesScroll" VerticalScrollBarVisibility="Auto" FocusVisualStyle="{x:Null}">
                                         <ContentControl x:Name="NotesHost" Margin="0,0,6,0"/>
                                     </ScrollViewer>
                                 </DockPanel>

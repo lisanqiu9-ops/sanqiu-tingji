@@ -271,6 +271,102 @@ public class NotesBatchTests
         Assert.Equal("负荷预测讨论", notes.Title);
     }
 
+    [Fact]
+    public async Task PrettyPrintedPartialSlightlyOverLimitPassesAfterMinification()
+    {
+        var lines = Enumerable.Range(0, 700)
+            .Select(i => new TranscriptLine { T = i * 5, Voice = 1, Src = $"讨论第{i + 1}条：台区源荷预测与分布式光伏15分钟功率聚合。" })
+            .ToList();
+        var items = Enumerable.Range(1, 68).Select(i => new { text = $"结论条目{i}：按15分钟粒度聚合分布式光伏功率", evidence = new[] { $"L{i}" } }).ToArray();
+        var pretty = System.Text.Json.JsonSerializer.Serialize(
+            new { title = "台区源荷预测", summary = "会议明确按15分钟粒度开展分布式光伏功率预测。", conclusions = items },
+            new System.Text.Json.JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+        Assert.True(pretty.Length > 6000, $"Expected pretty JSON > 6000 chars, got {pretty.Length}");
+        Assert.True(NotesBatch.CompactJson(pretty).Length < 6000, $"Expected compact JSON < 6000 chars, got {NotesBatch.CompactJson(pretty).Length}");
+
+        var seenLeaves = new ConcurrentDictionary<string, int>();
+        var notes = await NotesBatch.Generate(lines, "Simplified Chinese", null, NoteTemplates.Find("detailed", []),
+            DateTime.UtcNow, p =>
+            {
+                if (!p.Contains("Ordered partial notes (JSON)")) seenLeaves.AddOrUpdate(p, 1, (_, c) => c + 1);
+                return Task.FromResult(pretty);
+            });
+        Assert.Equal("台区源荷预测", notes.Title);
+        Assert.True(seenLeaves.Count >= 2);
+        Assert.All(seenLeaves.Values, c => Assert.Equal(1, c)); // No wasted retries once indentation is stripped.
+    }
+
+    [Fact]
+    public async Task PersistentlyOversizedValidPartialCondensesInsteadOfFailing()
+    {
+        var lines = Enumerable.Range(0, 700)
+            .Select(i => new TranscriptLine { T = i * 5, Voice = 1, Src = $"讨论第{i + 1}条：配电网台区重过载预警与反向送电策略。" })
+            .ToList();
+        var hugePoints = Enumerable.Range(1, 180)
+            .Select(i => new { text = $"详细分析要点{i}：台区配变容量校核与分布式光伏15分钟瞬时功率预测口径说明。", evidence = new[] { $"L{i}" } })
+            .ToArray();
+        var hugeValid = System.Text.Json.JsonSerializer.Serialize(
+            new
+            {
+                title = "台区风险预警",
+                summary = "会议讨论了配变重过载与反向重过载预警方案。",
+                topics = new[] { new { start = 10, title = "风险预警口径", summary = "聚焦配变重过载。", points = hugePoints, evidence = new[] { "L1" } } },
+                conclusions = new[] { new { text = "暂缓三相不平衡与电压越限预警", evidence = new[] { "L2" } } },
+            },
+            new System.Text.Json.JsonSerializerOptions { WriteIndented = false, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+        Assert.True(hugeValid.Length > 10000);
+
+        var condenseCalled = 0;
+        var notes = await NotesBatch.Generate(lines, "Simplified Chinese", null, NoteTemplates.Find("detailed", []),
+            DateTime.UtcNow, p =>
+            {
+                Assert.True(p.Length <= NotesBatch.MaxPromptChars);
+                if (p.StartsWith("Tighten the wording", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref condenseCalled);
+                    // Simulate a model that STILL returns oversized JSON so local trim fallback is exercised too.
+                    return Task.FromResult(hugeValid);
+                }
+                return Task.FromResult(hugeValid);
+            });
+        Assert.True(condenseCalled >= 1);
+        Assert.Equal("台区风险预警", notes.Title);
+        Assert.NotEmpty(notes.Topics);
+    }
+
+    [Fact]
+    public async Task LargeCloudBudgetAcceptsRichPartialsAndIncludesPartContext()
+    {
+        var lines = Enumerable.Range(0, 2600)
+            .Select(i => new TranscriptLine { T = i * 3, Voice = i % 3 + 1, Src = $"讨论第{i + 1}条：分布式光伏与公变专变台区负荷预测按小时与15分钟统一口径。" })
+            .ToList();
+        var richPoints = Enumerable.Range(1, 120)
+            .Select(i => new { text = $"深度要点{i}：明确发电表、总表与上网表抽数规则及净负荷计算口径。", evidence = new[] { $"L{i}" } })
+            .ToArray();
+        var richPartial = System.Text.Json.JsonSerializer.Serialize(
+            new
+            {
+                title = "台区源荷预测深度纪要",
+                summary = "完整梳理数据范围、功率口径与预警策略。",
+                topics = new[] { new { start = 0, title = "数据范围与口径", summary = "统一功率维度。", points = richPoints, evidence = new[] { "L1" } } },
+            },
+            new System.Text.Json.JsonSerializerOptions { WriteIndented = false, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+        Assert.InRange(richPartial.Length, 7000, 15000);
+
+        var leafPrompts = new ConcurrentBag<string>();
+        var notes = await NotesBatch.Generate(lines, "Simplified Chinese", null, NoteTemplates.Find("detailed", []),
+            DateTime.UtcNow, p =>
+            {
+                Assert.True(p.Length <= 64000);
+                if (!p.Contains("Ordered partial notes (JSON)")) leafPrompts.Add(p);
+                return Task.FromResult(richPartial);
+            }, maxPromptChars: 64000);
+
+        Assert.True(leafPrompts.Count >= 2);
+        Assert.All(leafPrompts, p => Assert.Contains($" of {leafPrompts.Count} (lines L", p));
+        Assert.Equal("台区源荷预测深度纪要", notes.Title);
+    }
+
 }
 
 [CollectionDefinition("Notes batch integration", DisableParallelization = true)]
@@ -498,6 +594,64 @@ public sealed class NotesBatchIntegrationTests : IDisposable
         Assert.Equal(expected, Assert.Single(prompts));
         Assert.Equal(NotesEngine.State.Idle, engine.Status);
         Assert.Equal(final, engine.Notes.Final);
+    }
+
+    private sealed class StubHandler(Func<string, int, (System.Net.HttpStatusCode Code, string Body)> handle) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var node = System.Text.Json.Nodes.JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct))!;
+            var prompt = node["messages"]![0]!["content"]!.GetValue<string>();
+            var maxTok = node["max_tokens"]!.GetValue<int>();
+            var (code, body) = handle(prompt, maxTok);
+            return new HttpResponseMessage(code) { Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json") };
+        }
+    }
+
+    [Fact]
+    public async Task DeepSeekPresetUsesSinglePassForOneHourMeetingAndFallsBackOnHttp400()
+    {
+        var store = new SessionStore(Path.Combine(folder, "sessions-ds"));
+        var session = store.Begin();
+        // ~1,291 lines with ~16-char Chinese sentences (~49K formatted chars), mirroring a real 60-minute meeting.
+        session.Lines = Enumerable.Range(0, 1291)
+            .Select(i => new TranscriptLine { Id = $"l{i}", T = i * 2.8, Voice = i % 4 + 1, Src = $"讨论第{i + 1}条光伏功率预测与台区聚合规则。" })
+            .ToList();
+        var provider = new AiProvider { Preset = "deepseek", BaseUrl = "http://localhost/v1", Model = "deepseek-v4-pro" };
+        AIKey.Save(provider.Id, "test-key");
+        var seen = new List<(int Len, int MaxTokens)>();
+        var rejectLarge = false;
+        const string okJson = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"title\\\":\\\"台区源荷预测\\\",\\\"summary\\\":\\\"明确15分钟光伏功率预测与台区预警口径。\\\",\\\"topics\\\":[{\\\"start\\\":0,\\\"title\\\":\\\"预测口径\\\",\\\"summary\\\":\\\"统一功率维度。\\\",\\\"points\\\":[{\\\"text\\\":\\\"采用15分钟粒度\\\",\\\"evidence\\\":[\\\"L1\\\"]}],\\\"evidence\\\":[\\\"L1\\\"]}]}\"}}]}";
+        using var stubHttp = new HttpClient(new StubHandler((p, maxTok) =>
+        {
+            lock (seen) seen.Add((p.Length, maxTok));
+            if (rejectLarge && (p.Length > NotesBatch.MaxPromptChars || maxTok > 6000))
+                return (System.Net.HttpStatusCode.BadRequest, "{\"error\":\"context_length_exceeded\"}");
+            return (System.Net.HttpStatusCode.OK, okJson);
+        }));
+        var dsClient = new AiClient(stubHttp) { Provider = () => provider };
+        dsClient.Refresh();
+        var engine = new NotesEngine(dsClient, store) { Language = () => "Simplified Chinese" };
+        var detailed = NoteTemplates.Find("detailed", []);
+
+        // 1. Default 64K budget handles the entire 60-minute meeting in a single coherent request.
+        var res1 = await engine.Update(session.Id, final: true, CancellationToken.None, selectedTemplate: detailed);
+        Assert.True(res1.Success, res1.Message);
+        var single = Assert.Single(seen);
+        Assert.InRange(single.Len, 40000, 64000);
+        Assert.Equal(8192, single.MaxTokens);
+
+        // 2. If a smaller model rejects the large request with HTTP 400, it seamlessly falls back to 24K chunking.
+        seen.Clear();
+        rejectLarge = true;
+        var res2 = await engine.Update(session.Id, final: true, CancellationToken.None, selectedTemplate: detailed);
+        Assert.True(res2.Success, res2.Message);
+        Assert.True(seen.Count >= 4); // 1 rejected 64K + chunked leaves + merge
+        Assert.All(seen.Skip(1), s =>
+        {
+            Assert.True(s.Len <= NotesBatch.MaxPromptChars, $"Fallback exceeded 24K: {s.Len}");
+            Assert.Equal(6000, s.MaxTokens);
+        });
     }
 }
 

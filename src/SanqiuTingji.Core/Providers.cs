@@ -29,7 +29,9 @@ public sealed record ProviderPreset(
     double Spacing = 0.25,
     bool KeyOptional = false,
     string? Hint = null,
-    string? DefaultApiPath = null)
+    string? DefaultApiPath = null,
+    int NotesPromptChars = NotesBatch.MaxPromptChars,
+    int NotesMaxTokens = 6000)
 {
     /// Ling's gateway answers fact-like prompts with a search essay; its replies are checked for that.
     public bool ChecksHijack => Id == "ling";
@@ -54,47 +56,63 @@ public sealed record ProviderPreset(
 
     private static JsonObject ThinkingOff() => new() { ["thinking"] = new JsonObject { ["type"] = "disabled" } };
 
+    private const int CloudPromptChars = 64000;
+    private const int CloudNotesMaxTokens = 8192;
+
     // Addresses checked against each platform (all answer /models, 401 without a key); models taken
     // from the platforms' current lists (UCloud's aggregated list mirrors the vendors' names).
+    // Modern 128K+ cloud platforms read a full ~1h meeting in one pass instead of fragmenting at 24K;
+    // NotesEngine still falls back to 24K chunking automatically if a smaller model returns HTTP 400/413.
     public static readonly ProviderPreset[] All =
     [
         new("deepseek", "DeepSeek", "https://api.deepseek.com/v1", ["deepseek-chat", "deepseek-reasoner"],
-            "https://platform.deepseek.com/api_keys"),
+            "https://platform.deepseek.com/api_keys",
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
         new("bailian", "阿里云百炼（通义千问）", "https://dashscope.aliyuncs.com/compatible-mode/v1",
             ["qwen-plus", "qwen-flash", "qwen-max"],
             "https://bailian.console.aliyun.com/",
-            () => new JsonObject { ["enable_thinking"] = false }),
+            () => new JsonObject { ["enable_thinking"] = false },
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
         new("ark", "火山方舟（豆包）", "https://ark.cn-beijing.volces.com/api/v3",
             ["doubao-seed-2-1-lite-260915", "doubao-seed-2-1-turbo-260628", "doubao-seed-2-1-pro-260628"],
             "https://console.volcengine.com/ark", ThinkingOff,
-            Hint: "也可以填方舟控制台里以 ep- 开头的接入点 ID"),
+            Hint: "也可以填方舟控制台里以 ep- 开头的接入点 ID",
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
         new("moonshot", "Kimi（月之暗面）", "https://api.moonshot.cn/v1", ["kimi-k2.5", "moonshot-v1-32k"],
-            "https://platform.moonshot.cn/console/api-keys"),
+            "https://platform.moonshot.cn/console/api-keys",
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
         new("zhipu", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", ["glm-4.5-air", "glm-4.5"],
-            "https://open.bigmodel.cn/usercenter/apikeys", ThinkingOff),
+            "https://open.bigmodel.cn/usercenter/apikeys", ThinkingOff,
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
         new("openai", "OpenAI (GPT)", "https://api.openai.com/v1", ["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini"],
             "https://platform.openai.com/api-keys",
-            Hint: "支持 GPT-4.1 / GPT-4o 等官方接口，也可点「拉取列表」更新可用模型"),
+            Hint: "支持 GPT-4.1 / GPT-4o 等官方接口，也可点「拉取列表」更新可用模型",
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
         new("gemini", "Google Gemini API", "https://generativelanguage.googleapis.com/v1beta/openai",
             ["gemini-2.5-flash", "gemini-2.5-pro"],
             "https://aistudio.google.com/apikey",
-            Hint: "使用 Google AI Studio API Key（OpenAI 兼容接口）"),
+            Hint: "使用 Google AI Studio API Key（OpenAI 兼容接口）",
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
         new("siliconflow", "硅基流动", "https://api.siliconflow.cn/v1", [],
             "https://cloud.siliconflow.cn/account/ak", Hint: "填好 key 后点「拉取列表」"),
         new("ucloud", "UCloud 模型服务（聚合）", "https://api.modelverse.cn/v1",
             ["deepseek-v4.1-flash", "qwen3.7-plus", "glm-5.3-flash", "doubao-seed-2-1-lite-260915"],
             "https://console.ucloud.cn/",
-            Hint: "一个 key 可用 DeepSeek、千问、GLM、豆包、Kimi 等多个模型"),
+            Hint: "一个 key 可用 DeepSeek、千问、GLM、豆包、Kimi 等多个模型",
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
         new("minimax", "MiniMax", "https://api.minimaxi.com/v1", ["MiniMax-M3", "MiniMax-M2.7"],
-            "https://platform.minimaxi.com/"),
+            "https://platform.minimaxi.com/",
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
         new("hunyuan", "腾讯混元", "https://api.hunyuan.cloud.tencent.com/v1", ["hunyuan-turbos-latest"],
-            "https://console.cloud.tencent.com/hunyuan"),
+            "https://console.cloud.tencent.com/hunyuan",
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
         new("qianfan", "百度千帆（文心）", "https://qianfan.baidubce.com/v2", [],
             "https://console.bce.baidu.com/qianfan/", Hint: "填好 key 后点「拉取列表」"),
         new("ling", "蚂蚁百灵 Ling", "https://api.ant-ling.com/v1", ["Ling-3.1-flash", "Ling-3.0-flash"],
             "https://chat.ant-ling.com/platform/api", ThinkingOff, Spacing: 0.6),
         new("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", [], "https://openrouter.ai/keys",
-            Hint: "填好 key 后点「拉取列表」"),
+            Hint: "填好 key 后点「拉取列表」",
+            NotesPromptChars: CloudPromptChars, NotesMaxTokens: CloudNotesMaxTokens),
         new("ollama", "本地 Ollama", "http://localhost:11434/v1", [], "https://ollama.com/download",
             KeyOptional: true, DefaultApiPath: "/v1",
             Hint: "支持本机或局域网 Ollama。填写 http://localhost:11434 自动补全 /v1；点「拉取列表」选已下载模型。"),

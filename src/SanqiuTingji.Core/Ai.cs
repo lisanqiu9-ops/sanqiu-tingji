@@ -72,6 +72,7 @@ public enum AiFailure { NoKey, InvalidKey, RateLimited, Hijacked, Timeout, Http,
 public sealed class AiException(AiFailure failure, int code = 0) : Exception($"ai: {failure}{(code > 0 ? $" {code}" : "")}")
 {
     public AiFailure Failure { get; } = failure;
+    public int Code { get; } = code;
 }
 
 /// The AI service in use (see `AiProvider`): any OpenAI-compatible chat completions API. One shared

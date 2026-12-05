@@ -516,39 +516,59 @@ public sealed class NotesEngine
             var lang = Language();
             var names = SpeakerLabels.Names(new Session { Lines = lines, VoiceNames = session.VoiceNames, VoiceGuesses = session.VoiceGuesses });
             var started = DateTime.Now;
-            // Avoid constructing an unbounded live prompt from accumulated notes or transcript.
-            var estimate = lines.Skip(Math.Max(0, from - 2)).Sum(l => (long)l.Src.Length + 100)
+            var preset = ai.Current?.Info;
+            var primaryBudget = final ? Math.Max(NotesBatch.MaxPromptChars, preset?.NotesPromptChars ?? NotesBatch.MaxPromptChars) : NotesBatch.MaxPromptChars;
+            var primaryMaxTokens = final ? Math.Max(6000, preset?.NotesMaxTokens ?? 6000) : 6000;
+            var primaryTimeout = primaryBudget > NotesBatch.MaxPromptChars ? TimeSpan.FromSeconds(150) : TimeSpan.FromSeconds(90);
+            // Rough upper bound to avoid constructing a multi-megabyte prompt before checking exact Length.
+            var estimate = lines.Skip(Math.Max(0, from - 2)).Sum(l => (long)l.Src.Length + 28)
                 + (final ? 0 : JsonSerializer.Serialize(based, Json.Options).Length);
             // The user's glossary: the words this meeting mentions, written their way.
             var mine = Terms?.ForNotes(string.Join("\n", lines.Select(l => l.Src)), template.Id, ct) ?? [];
             var glossary = mine.Count == 0 ? ""
                 : "\n\nThe user's glossary — always write these exactly so; a word that sounds like one of them is that word: " + string.Join("; ", mine);
-            var prompt = estimate <= NotesBatch.MaxPromptChars
-                ? NotesPrompt.Build(based, lines, from, lang, final, names, template, session.StartedAt, ct: ct) + glossary : null;
-            MeetingNotes? next = null;
-            if (prompt == null || prompt.Length > NotesBatch.MaxPromptChars)
+
+            async Task<MeetingNotes?> RunWithBudgetAsync(int budget, int maxTokens, TimeSpan timeout)
             {
-                onProgress?.Invoke("正在分段整理长会议…");
-                next = await NotesBatch.Generate(lines, lang, names, template, session.StartedAt,
-                    p => ai.Chat(p, $"Update the notes. Write them in {lang}.",
-                        AiClient.Priority.Notes, json: true, maxTokens: 6000, timeout: TimeSpan.FromSeconds(90), ct: ct),
-                    finalChat: p => ai.Chat(p, $"Update the notes. Write them in {lang}.",
-                        AiClient.Priority.Notes, json: true, maxTokens: 6000, timeout: TimeSpan.FromSeconds(90), ct: ct),
-                    ct: ct, glossary: glossary);
-            }
-            else
-            {
+                var prompt = estimate <= budget * 2L
+                    ? NotesPrompt.Build(based, lines, from, lang, final, names, template, session.StartedAt, ct: ct) + glossary : null;
+                if (prompt == null || prompt.Length > budget)
+                {
+                    onProgress?.Invoke("正在分段整理长会议…");
+                    return await NotesBatch.Generate(lines, lang, names, template, session.StartedAt,
+                        p => ai.Chat(p, $"Update the notes. Write them in {lang}.",
+                            AiClient.Priority.Notes, json: true, maxTokens: maxTokens, timeout: timeout, ct: ct),
+                        finalChat: p => ai.Chat(p, $"Update the notes. Write them in {lang}.",
+                            AiClient.Priority.Notes, json: true, maxTokens: maxTokens, timeout: timeout, ct: ct),
+                        ct: ct, glossary: glossary, maxPromptChars: budget, onProgress: onProgress);
+                }
                 onProgress?.Invoke("正在等待云端 API 返回纪要…");
+                var lineTimes = lines.Select(l => l.T).ToList();
+                var startT = lines.FirstOrDefault()?.T ?? 0;
                 for (var attempt = 1; attempt <= (final ? 2 : 1); attempt++)
                 {
                     ct.ThrowIfCancellationRequested();
                     var raw = await ai.Chat(prompt, $"Update the notes. Write them in {lang}.", AiClient.Priority.Notes,
-                        json: true, maxTokens: 6000, timeout: TimeSpan.FromSeconds(90), ct: ct);
-                    var parsed = NotesPrompt.Parse(raw, lines.Select(l => l.T).ToList(), lines.FirstOrDefault()?.T ?? 0, template);
+                        json: true, maxTokens: maxTokens, timeout: timeout, ct: ct);
+                    var parsed = NotesPrompt.Parse(NotesBatch.CompactJson(raw), lineTimes, startT, template)
+                                 ?? NotesPrompt.Parse(raw, lineTimes, startT, template);
                     if (parsed == null) throw new AiException(AiFailure.Parse);
-                    if (NotesPrompt.Written(parsed, lang)) { next = parsed; break; }
+                    if (NotesPrompt.Written(parsed, lang)) return parsed;
                     Log.Debug($"notes: reply not in {lang} (attempt {attempt}), dropped");
                 }
+                return null;
+            }
+
+            MeetingNotes? next;
+            try
+            {
+                next = await RunWithBudgetAsync(primaryBudget, primaryMaxTokens, primaryTimeout);
+            }
+            catch (AiException e) when (e.Failure == AiFailure.Http && e.Code is 400 or 413
+                                        && (primaryBudget > NotesBatch.MaxPromptChars || primaryMaxTokens > 6000))
+            {
+                Log.Debug($"notes: HTTP {e.Code} with budget={primaryBudget}/tokens={primaryMaxTokens}, falling back to {NotesBatch.MaxPromptChars}/6000");
+                next = await RunWithBudgetAsync(NotesBatch.MaxPromptChars, 6000, TimeSpan.FromSeconds(90));
             }
             ct.ThrowIfCancellationRequested();
             if (next == null)
