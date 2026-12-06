@@ -489,18 +489,22 @@ public sealed class NotesCompareWindow : Window
         ApplyColumnHead(rightHeadCard, rightActionHost, rightMetaText, rightStaleTag, rightMetricsPanel,
             right, left, rightWords, leftWords, right.Id == activeId, isLeft: false, busy, transcriptHash);
 
-        // Collect union of ordered structural sections across both versions.
-        var sectionOrder = CollectSectionOrder(left.Notes, right.Notes);
-
-        // Render left & right NotesRenderer cards + dashed glass placeholder for missing sections.
+        // Render each side cleanly in its own template order without injecting fake empty placeholder cards.
         var names = SpeakerLabels.Names(snap);
         leftAnchors.Clear();
         rightAnchors.Clear();
-        leftNotesHost.Content = BuildAlignedColumn(left, snap.StartedAt, names, sectionOrder, leftAnchors);
-        rightNotesHost.Content = BuildAlignedColumn(right, snap.StartedAt, names, sectionOrder, rightAnchors);
+        leftNotesHost.Content = NotesRenderer.Build(
+            left.Notes, snap.StartedAt, fontSize: 13.5, cards: true, names: names,
+            localizeHeadings: IsBuiltInTemplate(left.TemplateId),
+            onSectionBuilt: (key, el) => leftAnchors[key] = el);
+        rightNotesHost.Content = NotesRenderer.Build(
+            right.Notes, snap.StartedAt, fontSize: 13.5, cards: true, names: names,
+            localizeHeadings: IsBuiltInTemplate(right.TemplateId),
+            onSectionBuilt: (key, el) => rightAnchors[key] = el);
 
-        // Anchor buttons
-        RebuildAnchorStrip(sectionOrder);
+        // Anchor bar lists only sections shared by both versions (full titles, no mid-word truncation).
+        var (sharedAnchors, leftOnly, rightOnly) = CollectSharedAnchors(left.Notes, right.Notes);
+        RebuildAnchorStrip(sharedAnchors, leftOnly, rightOnly, left.ShortTemplateName(), right.ShortTemplateName());
         if (animate)
         {
             Motion.FadeIn(leftNotesHost, 150);
@@ -609,69 +613,28 @@ public sealed class NotesCompareWindow : Window
         RefreshFromStore();
     }
 
-    private UIElement BuildAlignedColumn(
-        NoteVersion version,
-        DateTime startedAt,
-        IReadOnlyDictionary<int, string> names,
-        List<(string Key, string Label)> sectionOrder,
-        Dictionary<string, FrameworkElement> anchors)
-    {
-        var builtIn = IsBuiltInTemplate(version.TemplateId);
-        var built = new Dictionary<string, FrameworkElement>(StringComparer.Ordinal);
-        var rendered = NotesRenderer.Build(
-            version.Notes,
-            startedAt,
-            fontSize: 13.5,
-            cards: true,
-            names: names,
-            localizeHeadings: builtIn,
-            onSectionBuilt: (key, el) => built[key] = el);
-
-        if (rendered is not StackPanel panel) return rendered;
-
-        // Reorder/inject subtle frosted placeholder cards for sections present only in the other version.
-        var children = panel.Children.Cast<UIElement>().ToList();
-        panel.Children.Clear();
-        var used = new HashSet<UIElement>();
-        foreach (var (key, label) in sectionOrder)
-        {
-            if (built.TryGetValue(key, out var el))
-            {
-                panel.Children.Add(el);
-                used.Add(el);
-                anchors[key] = el;
-            }
-            else
-            {
-                var emptyCard = BuildMissingSectionCard(version.ShortTemplateName(), label);
-                panel.Children.Add(emptyCard);
-                anchors[key] = emptyCard;
-            }
-        }
-        foreach (var leftover in children)
-        {
-            if (!used.Contains(leftover)) panel.Children.Add(leftover);
-        }
-        return panel;
-    }
-
-    private void RebuildAnchorStrip(List<(string Key, string Label)> sectionOrder)
+    private void RebuildAnchorStrip(
+        List<(string Key, string Label, string? Tooltip)> sharedAnchors,
+        List<string> leftOnly,
+        List<string> rightOnly,
+        string leftTemplateName,
+        string rightTemplateName)
     {
         anchorButtonsPanel.Children.Clear();
         anchorButtons.Clear();
         anchorButtonsPanel.Children.Add(new TextBlock
         {
-            Text = "结构跳转对齐：",
+            Text = "共有模块对齐：",
             FontSize = 11.5,
             Foreground = Theme.Grey2,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 4, 0),
         });
 
-        if (!sectionOrder.Any(s => s.Key == activeAnchorKey))
-            activeAnchorKey = sectionOrder.FirstOrDefault().Key ?? "overview";
+        if (!sharedAnchors.Any(s => s.Key == activeAnchorKey))
+            activeAnchorKey = sharedAnchors.FirstOrDefault().Key ?? "overview";
 
-        foreach (var (key, label) in sectionOrder)
+        foreach (var (key, label, tip) in sharedAnchors)
         {
             var k = key;
             var btn = new Button
@@ -684,10 +647,29 @@ public sealed class NotesCompareWindow : Window
                 Background = new SolidColorBrush(Color.FromArgb(0xDC, 0xFF, 0xFF, 0xFF)),
                 BorderBrush = new SolidColorBrush(Color.FromArgb(0x1A, 0x16, 0x28, 0x4C)),
                 Tag = k == activeAnchorKey ? "anchor-active" : null,
+                ToolTip = tip,
             };
             btn.Click += (_, _) => JumpBothToSection(k);
             anchorButtonsPanel.Children.Add(btn);
             anchorButtons.Add((k, btn));
+        }
+
+        if (leftOnly.Count > 0 || rightOnly.Count > 0)
+        {
+            var tipLines = new List<string>();
+            if (leftOnly.Count > 0)
+                tipLines.Add($"左版（{leftTemplateName}）独有：{string.Join("、", leftOnly)}");
+            if (rightOnly.Count > 0)
+                tipLines.Add($"右版（{rightTemplateName}）独有：{string.Join("、", rightOnly)}");
+            anchorButtonsPanel.Children.Add(new TextBlock
+            {
+                Text = "· 其余栏目按各自模板顺序展示",
+                FontSize = 11.2,
+                Foreground = Theme.Grey2,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(4, 0, 0, 0),
+                ToolTip = string.Join("\n", tipLines),
+            });
         }
     }
 
@@ -827,30 +809,66 @@ public sealed class NotesCompareWindow : Window
         maxBtn.Content = max ? "❐" : "▢";
     }
 
-    private static List<(string Key, string Label)> CollectSectionOrder(MeetingNotes left, MeetingNotes right)
+    private static (List<(string Key, string Label, string? Tooltip)> Shared, List<string> LeftOnly, List<string> RightOnly)
+        CollectSharedAnchors(MeetingNotes left, MeetingNotes right)
     {
-        var list = new List<(string Key, string Label)>();
+        var shared = new List<(string Key, string Label, string? Tooltip)>();
+        var leftOnly = new List<string>();
+        var rightOnly = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        void Add(string key, string label)
+
+        void AddShared(string key, string label, string? tip = null)
         {
-            if (seen.Add(key)) list.Add((key, label));
+            if (seen.Add(key)) shared.Add((key, label, tip));
         }
 
-        Add("overview", "概要");
-        if (left.Topics.Count > 0 || right.Topics.Count > 0) Add("topics", "议题");
-        foreach (var part in left.Parts().Concat(right.Parts()).Where(p => p.Items.Count > 0))
+        AddShared("overview", "概要");
+        if (left.Topics.Count > 0 && right.Topics.Count > 0) AddShared("topics", "议题");
+        else if (left.Topics.Count > 0) leftOnly.Add("议题");
+        else if (right.Topics.Count > 0) rightOnly.Add("议题");
+
+        static string PartKey(NoteSection p) => "part:" + (string.IsNullOrWhiteSpace(p.Key) ? p.Title : p.Key);
+
+        var leftParts = left.Parts().Where(p => p.Items.Count > 0).ToList();
+        var rightParts = right.Parts().Where(p => p.Items.Count > 0).ToList();
+        var rightByKey = new Dictionary<string, NoteSection>(StringComparer.Ordinal);
+        foreach (var rp in rightParts) rightByKey.TryAdd(PartKey(rp), rp);
+        var matchedRightKeys = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var lp in leftParts)
         {
-            var key = "part:" + (string.IsNullOrWhiteSpace(part.Key) ? part.Title : part.Key);
-            var label = part.Key switch
+            var key = PartKey(lp);
+            if (rightByKey.TryGetValue(key, out var rp))
             {
-                "conclusions" => "结论",
-                "todos" => "待办",
-                _ => part.Title.Length <= 6 ? part.Title : part.Title[..6],
-            };
-            Add(key, label);
+                matchedRightKeys.Add(key);
+                var label = lp.Key switch
+                {
+                    "conclusions" => "结论",
+                    "todos" => "待办",
+                    _ => lp.Title.Trim(),
+                };
+                var tip = !string.Equals(lp.Title, rp.Title, StringComparison.Ordinal)
+                    ? $"左版：{lp.Title} · 右版：{rp.Title}"
+                    : (label != lp.Title ? lp.Title : null);
+                AddShared(key, label, tip);
+            }
+            else
+            {
+                leftOnly.Add(lp.Title.Trim());
+            }
         }
-        if (left.Terms.Count > 0 || right.Terms.Count > 0) Add("terms", "术语");
-        return list;
+        foreach (var rp in rightParts)
+        {
+            var key = PartKey(rp);
+            if (!matchedRightKeys.Contains(key))
+                rightOnly.Add(rp.Title.Trim());
+        }
+
+        if (left.Terms.Count > 0 && right.Terms.Count > 0) AddShared("terms", "人名与术语");
+        else if (left.Terms.Count > 0) leftOnly.Add("人名与术语");
+        else if (right.Terms.Count > 0) rightOnly.Add("人名与术语");
+
+        return (shared, leftOnly, rightOnly);
     }
 
     private static int CountPart(MeetingNotes notes, string key, int fallback)
@@ -882,37 +900,6 @@ public sealed class NotesCompareWindow : Window
             Foreground = highlight ? Theme.Primary : Theme.Grey,
         },
     };
-
-    private static Border BuildMissingSectionCard(string templateShort, string sectionLabel)
-    {
-        var box = new Grid();
-        box.Children.Add(new System.Windows.Shapes.Rectangle
-        {
-            Stroke = new SolidColorBrush(Color.FromArgb(0x2A, 0x16, 0x28, 0x4C)),
-            StrokeThickness = 1,
-            StrokeDashArray = [4, 3],
-            RadiusX = 14,
-            RadiusY = 14,
-            Fill = new SolidColorBrush(Color.FromArgb(0x78, 0xFF, 0xFF, 0xFF)),
-        });
-        box.Children.Add(new TextBlock
-        {
-            Text = $"当前模板（{templateShort}）未包含「{sectionLabel}」模块",
-            FontSize = 12,
-            Foreground = Theme.Grey2,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(16, 16, 16, 16),
-        });
-        return new Border
-        {
-            CornerRadius = new CornerRadius(14),
-            BorderThickness = new Thickness(1),
-            BorderBrush = Brushes.Transparent,
-            Margin = new Thickness(0, 0, 0, 14),
-            Child = box,
-        };
-    }
 
     internal static Border BuildStaleBadge() => new()
     {

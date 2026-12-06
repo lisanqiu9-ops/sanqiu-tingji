@@ -168,8 +168,12 @@ public sealed class MediaImportWindow : Window
         DockPanel.SetDock(downloadBtn, Dock.Right);
         linkRow.Children.Add(downloadBtn);
         link.Style = (Style)FindResource("Field");
-        link.Tag = "B 站、YouTube 等视频页面的链接";
-        link.TextChanged += (_, _) => downloadBtn.IsEnabled = link.Text.Trim().Length > 0;
+        link.Tag = "支持 B 站 / YouTube 链接或带标题的分享文案";
+        link.TextChanged += (_, _) =>
+        {
+            downloadBtn.IsEnabled = link.Text.Trim().Length > 0;
+            if (hintNote.Visibility == Visibility.Visible) hintNote.Visibility = Visibility.Collapsed;
+        };
         link.KeyDown += (_, e) =>
         {
             if (e.Key == System.Windows.Input.Key.Enter && downloadBtn.IsEnabled) SubmitLink();
@@ -282,7 +286,15 @@ public sealed class MediaImportWindow : Window
 
     private void SubmitLink()
     {
-        if (!model.Imports.EnqueueLink(link.Text, BuildOptions())) return;
+        if (!SanqiuTingji.Speech.VideoDownload.TryExtractWebUrl(link.Text, out var cleanUrl)
+            || !model.Imports.EnqueueLink(cleanUrl, BuildOptions()))
+        {
+            hintNote.Text = "未识别到有效的 http(s) 视频链接。请粘贴 B 站 / YouTube 网页链接或带标题的分享文案。";
+            hintNote.Visibility = Visibility.Visible;
+            link.Focus();
+            link.SelectAll();
+            return;
+        }
         DialogResult = true;
         Close();
     }

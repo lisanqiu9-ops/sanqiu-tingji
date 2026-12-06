@@ -11,12 +11,14 @@ public partial class MainWindow
     private string? queuePopupStructureKey;
     private ProgressBar? popupActiveBar;
     private TextBlock? popupActiveDetail;
+    private int importErrorSeq;
 
     private void InitMediaImport()
     {
         model.Imports.Changed += OnImportProgressChanged;
         model.Imports.Imported += OnMediaImported;
         model.Imports.Failed += OnMediaImportFailed;
+        model.Imports.Cancelled += OnMediaImportCancelled;
         OnImportProgressChanged(model.Imports.Snapshot);
     }
 
@@ -25,13 +27,21 @@ public partial class MainWindow
         model.Imports.Changed -= OnImportProgressChanged;
         model.Imports.Imported -= OnMediaImported;
         model.Imports.Failed -= OnMediaImportFailed;
+        model.Imports.Cancelled -= OnMediaImportCancelled;
     }
 
     private void ImportMedia_Click(object sender, RoutedEventArgs e)
     {
         if (ImportQueuePopup != null) ImportQueuePopup.IsOpen = false;
+        var seq = importErrorSeq;
         var window = new MediaImportWindow(model) { Owner = this };
-        window.ShowDialog();
+        if (window.ShowDialog() == true && importErrorSeq == seq && ImportErrorCard != null)
+            ImportErrorCard.Visibility = Visibility.Collapsed;
+    }
+
+    private void DismissImportError_Click(object sender, RoutedEventArgs e)
+    {
+        if (ImportErrorCard != null) Motion.FadeOut(ImportErrorCard, 150);
     }
 
     private void CancelImport_Click(object sender, RoutedEventArgs e)
@@ -472,6 +482,18 @@ public partial class MainWindow
     }
 
     private void OnMediaImportFailed(string message)
+    {
+        importErrorSeq++;
+        if (ImportErrorCard != null && ImportErrorText != null)
+        {
+            ImportErrorText.Text = message;
+            ImportErrorCard.Visibility = Visibility.Visible;
+            Motion.Reveal(ImportErrorCard, offsetY: -4, ms: 180);
+        }
+        ShowGlassToast(message);
+    }
+
+    private void OnMediaImportCancelled(string message)
     {
         ShowGlassToast(message);
     }

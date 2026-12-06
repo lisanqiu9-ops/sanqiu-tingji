@@ -191,6 +191,33 @@
                         </StackPanel>
                     </Border>
 
+                    <!-- Persistent dismissible Liquid Glass import error card (never vanishes silently after 2.6s) -->
+                    <Border x:Name="ImportErrorCard" Visibility="Collapsed" Margin="0,10,0,0" CornerRadius="12" Padding="11,9"
+                            BorderBrush="#52FF9500" BorderThickness="1">
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                <GradientStop Color="#ECFFF8EB" Offset="0"/>
+                                <GradientStop Color="#E4FFFCF5" Offset="1"/>
+                            </LinearGradientBrush>
+                        </Border.Background>
+                        <StackPanel>
+                            <DockPanel>
+                                <Button DockPanel.Dock="Right" Style="{StaticResource GhostBtn}"
+                                        Padding="4" Width="20" Height="20" ToolTip="关闭提示" Click="DismissImportError_Click">
+                                    <Canvas Width="10" Height="10">
+                                        <Path Data="M2,2 L8,8 M8,2 L2,8" Stroke="#9A6216" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                                    </Canvas>
+                                </Button>
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Ellipse Width="7" Height="7" Fill="{StaticResource Warn}" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                                    <TextBlock Text="后台导入失败" FontSize="11.8" FontWeight="SemiBold" Foreground="#8C4F00"/>
+                                </StackPanel>
+                            </DockPanel>
+                            <TextBlock x:Name="ImportErrorText" FontSize="11" Foreground="#7A4400"
+                                       Margin="0,5,0,0" TextWrapping="Wrap" LineHeight="16"/>
+                        </StackPanel>
+                    </Border>
+
                     <!-- Floating Right-Side Import Queue Popover (same glass language as NoticePopup) -->
                     <Popup x:Name="ImportQueuePopup" PlacementTarget="{Binding ElementName=ImportTaskCard}" Placement="Right"
                            HorizontalOffset="10" VerticalOffset="-8" StaysOpen="False" AllowsTransparency="True"

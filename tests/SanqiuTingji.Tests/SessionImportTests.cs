@@ -37,11 +37,51 @@ public sealed class SessionImportTests : IDisposable
     [Theory]
     [InlineData("file:///C:/private.wav")]
     [InlineData("--exec anything")]
+    [InlineData("--exec https://www.bilibili.com/video/BV123")]
     [InlineData("javascript:alert(1)")]
+    [InlineData("纯文字没有任何链接")]
     public async Task LinkImportRejectsNonWebInputBeforeStartingTools(string input)
     {
         await Assert.ThrowsAsync<ArgumentException>(() => SanqiuTingji.Speech.VideoDownload.Download(input, root, CancellationToken.None));
         Assert.False(Directory.Exists(root));
+    }
+
+    [Theory]
+    [InlineData("https://www.bilibili.com/video/BV1xx411c7mD/", "https://www.bilibili.com/video/BV1xx411c7mD/")]
+    [InlineData("【台区预测讲解】 https://www.bilibili.com/video/BV1xx411c7mD/?share_source=copy_web", "https://www.bilibili.com/video/BV1xx411c7mD/?share_source=copy_web")]
+    [InlineData("【干货分享】https://b23.tv/abcXYZ，快来看看！", "https://b23.tv/abcXYZ")]
+    [InlineData("https://b23.tv/abcXYZ复制打开B站", "https://b23.tv/abcXYZ")]
+    [InlineData("推荐视频（https://www.youtube.com/watch?v=dQw4w9WgXcQ）", "https://www.youtube.com/watch?v=dQw4w9WgXcQ")]
+    [InlineData("参考 https://en.wikipedia.org/wiki/Foo_(bar).", "https://en.wikipedia.org/wiki/Foo_(bar)")]
+    public void TryExtractWebUrlParsesShareSnippetsAndPlainLinks(string raw, string expected)
+    {
+        Assert.True(SanqiuTingji.Speech.VideoDownload.TryExtractWebUrl(raw, out var extracted));
+        Assert.Equal(expected, extracted);
+    }
+
+    [Fact]
+    public void FindDownloadedMediaSupportsNativeAudioWithoutFfmpeg()
+    {
+        var dir = Path.Combine(root, "dl");
+        Directory.CreateDirectory(dir);
+        File.WriteAllBytes(Path.Combine(dir, "media.m4a.part"), [1, 2]);
+        Assert.Null(SanqiuTingji.Speech.VideoDownload.FindDownloadedMedia(dir, preferWav: false));
+
+        var m4a = Path.Combine(dir, "media.m4a");
+        File.WriteAllBytes(m4a, [1, 2, 3]);
+        Assert.Equal(m4a, SanqiuTingji.Speech.VideoDownload.FindDownloadedMedia(dir, preferWav: false));
+
+        var wav = Path.Combine(dir, "media.wav");
+        File.WriteAllBytes(wav, [4, 5, 6]);
+        Assert.Equal(wav, SanqiuTingji.Speech.VideoDownload.FindDownloadedMedia(dir, preferWav: true));
+    }
+
+    [Fact]
+    public void FailureMessageSuggestsFfmpegOnlyWhenFormatRequiresTranscoding()
+    {
+        var msg = SanqiuTingji.Speech.VideoDownload.FailureMessage("ERROR: Requested format is not available.", hasFfmpeg: false);
+        Assert.Contains("FFmpeg", msg);
+        Assert.Contains("winget", msg);
     }
 
     [Theory]

@@ -81,6 +81,7 @@ public sealed class MediaImportQueue
     /// sessionId, title, lineCount, autoOpen (true for first completion in a batch; false for subsequent items so reading isn't interrupted).
     public event Action<string, string, int, bool>? Imported;
     public event Action<string>? Failed;
+    public event Action<string>? Cancelled;
 
     public MediaImportQueue(AppModel model, Dispatcher ui)
     {
@@ -160,10 +161,10 @@ public sealed class MediaImportQueue
 
     public bool EnqueueLink(string url, MediaImportOptions options)
     {
-        var trimmed = url.Trim();
-        if (string.IsNullOrEmpty(trimmed)) return false;
-        var label = Uri.TryCreate(trimmed, UriKind.Absolute, out var u) ? u.Host : trimmed;
-        var job = new ImportJob(Guid.NewGuid().ToString("N")[..8], trimmed, true, options, label, null, null);
+        if (!VideoDownload.TryExtractWebUrl(url, out var cleanUrl)) return false;
+        var label = Uri.TryCreate(cleanUrl, UriKind.Absolute, out var u) ? u.Host : cleanUrl;
+        Log.Debug($"import queue: enqueued link host={label}");
+        var job = new ImportJob(Guid.NewGuid().ToString("N")[..8], cleanUrl, true, options, label, null, null);
         var startPump = false;
         lock (gate)
         {
@@ -302,9 +303,13 @@ public sealed class MediaImportQueue
             string? title = null;
             if (job.IsRemote)
             {
-                UpdateProgress(job, "正在下载音轨…", "首次使用会自动准备下载工具", 0, true, 0);
+                UpdateProgress(job, "正在下载音轨…", "正在检查下载工具…", 0, true, 0);
                 tempDir = Path.Combine(Path.GetTempPath(), "SanqiuTingji-import-" + Guid.NewGuid().ToString("N"));
-                var downloaded = await VideoDownload.Download(job.Input, tempDir, token).ConfigureAwait(false);
+                var downloaded = await VideoDownload.Download(
+                    job.Input,
+                    tempDir,
+                    token,
+                    stage => UpdateProgress(job, "正在下载音轨…", stage, 0, true, 0)).ConfigureAwait(false);
                 mediaPath = downloaded.Path;
                 title = downloaded.Title;
             }
@@ -391,15 +396,17 @@ public sealed class MediaImportQueue
                 });
             }
 
+            Log.Debug($"import queue: completed remote={job.IsRemote} lines={lineCount}");
             RaiseUi(() => Imported?.Invoke(importedId, session.DisplayTitle, lineCount, autoOpen));
         }
         catch (OperationCanceledException)
         {
-            RaiseUi(() => Failed?.Invoke($"已取消导入「{job.DisplayName}」"));
+            Log.Debug($"import queue: cancelled remote={job.IsRemote}");
+            RaiseUi(() => Cancelled?.Invoke($"已取消导入「{job.DisplayName}」"));
         }
         catch (Exception ex)
         {
-            Log.Debug($"import queue: failed ({ex.GetType().Name})");
+            Log.Debug($"import queue: failed remote={job.IsRemote} ({ex.GetType().Name})");
             RaiseUi(() => Failed?.Invoke($"导入「{job.DisplayName}」失败：{ex.Message}"));
         }
         finally
