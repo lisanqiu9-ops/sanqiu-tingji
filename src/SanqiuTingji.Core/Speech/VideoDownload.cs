@@ -123,8 +123,10 @@ public static class VideoDownload
         }
 
         var title = uri.Host;
-        foreach (var line in result.Output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Reverse())
+        var titleLines = result.Output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        for (var i = titleLines.Length - 1; i >= 0; i--)
         {
+            var line = titleLines[i];
             try
             {
                 var parsed = System.Text.Json.JsonSerializer.Deserialize<string>(line.Trim());
