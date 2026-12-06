@@ -11,7 +11,8 @@ public sealed record MediaImportOptions(
     bool DistinguishVoices,
     string? GroupId = null,
     string? TemplateId = null,
-    bool AutoGenerateNotes = false);
+    bool AutoGenerateNotes = false,
+    VideoDownloadOptions? DownloadOptions = null);
 
 public sealed record PendingImportItem(
     string JobId,
@@ -305,11 +306,16 @@ public sealed class MediaImportQueue
             {
                 UpdateProgress(job, "正在下载音轨…", "正在检查下载工具…", 0, true, 0);
                 tempDir = Path.Combine(Path.GetTempPath(), "SanqiuTingji-import-" + Guid.NewGuid().ToString("N"));
+                var downloadOptions = job.Options.DownloadOptions ?? new VideoDownloadOptions(
+                    model.Settings.VideoCookieMode,
+                    model.Settings.VideoCookieFile,
+                    model.Settings.VideoCookieBrowser);
                 var downloaded = await VideoDownload.Download(
                     job.Input,
                     tempDir,
                     token,
-                    stage => UpdateProgress(job, "正在下载音轨…", stage, 0, true, 0)).ConfigureAwait(false);
+                    stage => UpdateProgress(job, "正在下载音轨…", stage, 0, true, 0),
+                    downloadOptions).ConfigureAwait(false);
                 mediaPath = downloaded.Path;
                 title = downloaded.Title;
             }

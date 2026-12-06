@@ -7,6 +7,9 @@ public enum DisplayMode { Notes, Subtitles }
 /// Which AI backend generates meeting notes when triggered: local subscribed CLI bridge or online cloud API.
 public enum AiEngineMode { LocalCli, CloudApi }
 
+/// How optional site cookies are passed to yt-dlp for links requiring authentication (e.g. YouTube / Douyin).
+public enum VideoCookieSource { None, File, Browser }
+
 /// Every setting, saved as %APPDATA%\SanqiuTingji\settings.json. Never holds an API key.
 public sealed class AppSettings
 {
@@ -42,6 +45,12 @@ public sealed class AppSettings
     public bool SaveMeetingAudio { get; set; } = true;
     /// Skip the lightweight parameter confirmation modal when dragging audio/video files onto the main window.
     public bool SkipDropImportConfirm { get; set; }
+    /// Optional site cookie source for yt-dlp video link downloads (default off: public Bilibili works without cookies).
+    public VideoCookieSource VideoCookieMode { get; set; } = VideoCookieSource.None;
+    /// Optional Netscape-format cookies.txt path passed locally to yt-dlp (never logged or uploaded).
+    public string? VideoCookieFile { get; set; }
+    /// Optional browser name passed to yt-dlp --cookies-from-browser when VideoCookieMode is Browser.
+    public string VideoCookieBrowser { get; set; } = "firefox";
     /// Order meetings in the sidebar by when they were added/imported (true) vs. their original recording date (false).
     public bool LibrarySortByAdded { get; set; } = true;
     /// Notes updated every ~45 s while the meeting runs; off by default for local/no-API workflow.

@@ -53,6 +53,7 @@ public sealed class SessionImportTests : IDisposable
     [InlineData("https://b23.tv/abcXYZ复制打开B站", "https://b23.tv/abcXYZ")]
     [InlineData("推荐视频（https://www.youtube.com/watch?v=dQw4w9WgXcQ）", "https://www.youtube.com/watch?v=dQw4w9WgXcQ")]
     [InlineData("参考 https://en.wikipedia.org/wiki/Foo_(bar).", "https://en.wikipedia.org/wiki/Foo_(bar)")]
+    [InlineData("9.97 复制打开抖音，看看【测试作品】标题... https://v.douyin.com/abcXYZ123/ 02/09 :1pm", "https://v.douyin.com/abcXYZ123/")]
     public void TryExtractWebUrlParsesShareSnippetsAndPlainLinks(string raw, string expected)
     {
         Assert.True(SanqiuTingji.Speech.VideoDownload.TryExtractWebUrl(raw, out var extracted));
@@ -100,6 +101,106 @@ public sealed class SessionImportTests : IDisposable
         Assert.Contains("412", message);
         Assert.DoesNotContain("private.example", message);
         Assert.DoesNotContain("secret", message);
+    }
+
+    [Fact]
+    public void BuildYtDlpArgumentsIncludesJsRuntimeAndSafeCookieOptions()
+    {
+        var fileArgs = SanqiuTingji.Speech.VideoDownload.BuildYtDlpArguments(
+            "https://youtu.be/jNQXAC9IVRw",
+            root,
+            ffmpegPath: null,
+            jsRuntime: ("node", @"C:\Program Files\nodejs\node.exe"),
+            cookieFile: Path.Combine(root, "cookies.tmp.txt"),
+            cookieBrowser: "firefox",
+            direct: false);
+        Assert.Contains("--js-runtimes", fileArgs);
+        Assert.Contains(@"node:C:\Program Files\nodejs\node.exe", fileArgs);
+        Assert.Contains("--cookies", fileArgs);
+        Assert.DoesNotContain("--cookies-from-browser", fileArgs);
+        Assert.DoesNotContain("--no-warnings", fileArgs);
+
+        var browserArgs = SanqiuTingji.Speech.VideoDownload.BuildYtDlpArguments(
+            "https://youtu.be/jNQXAC9IVRw",
+            root,
+            ffmpegPath: null,
+            jsRuntime: null,
+            cookieFile: null,
+            cookieBrowser: "Firefox",
+            direct: false);
+        var idx = browserArgs.IndexOf("--cookies-from-browser");
+        Assert.True(idx >= 0);
+        Assert.Equal("firefox", browserArgs[idx + 1]);
+
+        var injectedArgs = SanqiuTingji.Speech.VideoDownload.BuildYtDlpArguments(
+            "https://youtu.be/jNQXAC9IVRw",
+            root,
+            ffmpegPath: null,
+            jsRuntime: null,
+            cookieFile: null,
+            cookieBrowser: "chrome --exec calc",
+            direct: false);
+        Assert.DoesNotContain("--cookies-from-browser", injectedArgs);
+    }
+
+    [Fact]
+    public async Task MissingCookieFileFailsFastBeforeStartingTools()
+    {
+        var opts = new SanqiuTingji.Speech.VideoDownloadOptions(
+            VideoCookieSource.File,
+            Path.Combine(root, "missing-cookies.txt"));
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            SanqiuTingji.Speech.VideoDownload.Download("https://youtu.be/jNQXAC9IVRw", root, CancellationToken.None, null, opts));
+        Assert.Contains("Cookie 文件不存在", ex.Message);
+        Assert.False(Directory.Exists(root));
+    }
+
+    [Fact]
+    public void FailureMessageClassifiesYoutubeDouyinAndDpapiErrors()
+    {
+        var ytNoCookie = SanqiuTingji.Speech.VideoDownload.FailureMessage(
+            "ERROR: [youtube] jNQXAC9IVRw: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies");
+        Assert.Contains("YouTube", ytNoCookie);
+        Assert.Contains("cookies.txt", ytNoCookie);
+
+        var ytWithCookie = SanqiuTingji.Speech.VideoDownload.FailureMessage(
+            "ERROR: [youtube] jNQXAC9IVRw: Sign in to confirm you're not a bot.",
+            options: new(VideoCookieSource.File, "cookies.txt"));
+        Assert.Contains("过期", ytWithCookie);
+
+        var dyNoCookie = SanqiuTingji.Speech.VideoDownload.FailureMessage(
+            "WARNING: [Douyin] 123: Failed to download web detail JSON: HTTP Error 403: Forbidden\nERROR: [Douyin] 123: Fresh cookies (not necessarily logged in) are needed",
+            host: "v.douyin.com");
+        Assert.Contains("抖音", dyNoCookie);
+        Assert.Contains("开始收听", dyNoCookie);
+
+        var dyWithCookie = SanqiuTingji.Speech.VideoDownload.FailureMessage(
+            "ERROR: [Douyin] 123: Fresh cookies (not necessarily logged in) are needed",
+            options: new(VideoCookieSource.File, "cookies.txt"),
+            host: "v.douyin.com");
+        Assert.Contains("风控", dyWithCookie);
+
+        var dpapi = SanqiuTingji.Speech.VideoDownload.FailureMessage(
+            "ERROR: Failed to decrypt with DPAPI. See https://github.com/yt-dlp/yt-dlp/issues/10927");
+        Assert.Contains("cookies.txt", dpapi);
+        Assert.Contains("Firefox", dpapi);
+
+        var badFormat = SanqiuTingji.Speech.VideoDownload.FailureMessage(
+            "ERROR: cookies.txt does not look like a Netscape format cookies file");
+        Assert.Contains("Netscape", badFormat);
+    }
+
+    [Fact]
+    public void SanitizeErrorForLogRedactsUrlsPathsAndTokens()
+    {
+        var raw = "WARNING: something\nERROR: [Douyin] https://v.douyin.com/abc?token=secret123 failed reading C:\\Users\\Alice\\cookies.txt cookie=myval";
+        var summary = SanqiuTingji.Speech.VideoDownload.SanitizeErrorForLog(raw);
+        Assert.StartsWith("ERROR:", summary);
+        Assert.DoesNotContain("secret123", summary);
+        Assert.DoesNotContain("Alice", summary);
+        Assert.DoesNotContain("myval", summary);
+        Assert.Contains("<url>", summary);
+        Assert.Contains("<path>", summary);
     }
 
     [Fact]
