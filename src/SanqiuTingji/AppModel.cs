@@ -126,25 +126,31 @@ public sealed class AppModel
             // Select the template on its owner thread; even waiting on the store lock belongs off it.
             var templateId = await Task.Run(() => Store.Get(sessionId)?.TemplateId, token);
             token.ThrowIfCancellationRequested();
-            var template = NoteTemplates.Find(templateId ?? Settings.DefaultTemplateId, MyTemplates);
+            var customTemplates = MyTemplates.ToList();
+            var template = NoteTemplates.Find(templateId ?? Settings.DefaultTemplateId, customTemplates);
             NotesImportResult result;
             if (mode == AiEngineMode.CloudApi)
             {
-                result = await Notes.Update(sessionId, final: true, ct: token, selectedTemplate: template, onProgress: Progress);
+                result = await Notes.Update(sessionId, final: true, ct: token, selectedTemplate: template,
+                    onProgress: Progress, keepExistingActive: true, customTemplates: customTemplates);
             }
             else
             {
                 var config = CliBridge.FromSettings(Settings);
                 if (!config.IsReady) return new(false, L.T("本地 CLI 未配置，请前往设置。"));
+                var presetName = CliBridge.FindPreset(config.PresetId).Name;
+                var cliLabel = string.IsNullOrWhiteSpace(config.Model) ? presetName : $"{presetName} · {config.Model.Trim()}";
                 result = await NotesWorkshop.GenerateWithRunnerAsync(Store, sessionId, CliBridge.CreateRunner(config),
                     template, Glossary, language: "Simplified Chinese", maxChunkChars: config.RecommendedMaxChunkChars,
-                    onProgress: Progress, ct: token);
+                    onProgress: Progress, ct: token, engineLabel: cliLabel, keepExistingActive: true, customTemplates: customTemplates);
             }
             // The engine has decided the commit outcome; a later click can't change that result.
             if (result.Success)
             {
                 if (mode == AiEngineMode.LocalCli && Notes.ShownId == sessionId) Notes.Show(sessionId);
-                Say(L.F("纪要已生成：{0} 个议题，{1} 项待办", result.TopicCount, result.TodoCount));
+                Say(!result.IsAdopted && result.VersionSeq > 0
+                    ? L.F("已生成新版本 v{0}（原采用版已保留）", result.VersionSeq)
+                    : L.F("纪要已生成：{0} 个议题，{1} 项待办", result.TopicCount, result.TodoCount));
             }
             return result;
         }
@@ -411,7 +417,11 @@ public sealed class AppModel
                 if (dst != null) Store.Mutate(sessionId, _ => line.Dst = dst);
             });
         }
-        if (notesTouched) Ui(() => NotesChanged?.Invoke());
+        if (notesTouched)
+        {
+            Store.SyncActiveNotesVersion(sessionId);
+            Ui(() => NotesChanged?.Invoke());
+        }
         return count;
     }
 
@@ -458,6 +468,7 @@ public sealed class AppModel
                 }
             }
         });
+        Store.SyncActiveNotesVersion(sessionId);
         Ui(() => NotesChanged?.Invoke());
         return total;
     }

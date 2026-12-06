@@ -293,7 +293,11 @@ public partial class MainWindow : Window
         var s = model.Store.Get(id);
         if (s == null) { Detail.Visibility = Visibility.Collapsed; return; }
         var switched = forceSwitch || selected != id;
-        if (switched) LibraryError.Visibility = Visibility.Collapsed;
+        if (switched)
+        {
+            LibraryError.Visibility = Visibility.Collapsed;
+            OnSessionSwitchedForVersions(id);
+        }
         selected = id;
         Detail.Visibility = Visibility.Visible;
         EmptyText.Visibility = Visibility.Collapsed;
@@ -301,8 +305,11 @@ public partial class MainWindow : Window
         UiText.Set(MetaText, "Text", () => L.F("{0:yyyy年M月d日 HH:mm} · 时长 {1} · {2} 句{3}", s.StartedAt.ToLocalTime(), Minutes(s), s.Lines.Count, (s.Id == model.LiveSessionId ? " · 正在记录" : "")) + LibraryMeta(s.Id));
         if (switched) lines.Clear();
         shownSession = s;
+        var versionState = LoadVersionState(id);
+        var (viewingVer, activeVer, isPreview) = ResolveDisplayedVersion(id, versionState);
+        var displayedNotes = viewingVer?.Notes ?? s.Notes;
         var chooseTab = !keepTab && switched;
-        var preferNotes = s.Notes is { IsEmpty: false } || model.NotesRunFor(id) != null || notesOutcomes.ContainsKey(id);
+        var preferNotes = displayedNotes is { IsEmpty: false } || model.NotesRunFor(id) != null || notesOutcomes.ContainsKey(id);
         if (model.Store.Snapshot(id) is { } snap)
         {
             pendingTranscript = snap;
@@ -311,21 +318,27 @@ public partial class MainWindow : Window
             RefreshAudioPane(snap, switched);
         }
         RenderTemplateBox(s);
+        var isBusy = model.NotesRunFor(id) != null || model.Notes.GeneratingId == id;
+        RenderVersionChrome(s, versionState, viewingVer, activeVer, isPreview, isBusy);
         RefreshNotesControls();
         var hasLines = s.Lines.Count > 0;
         ExportBtn.Visibility = hasLines ? Visibility.Visible : Visibility.Collapsed;
         NotesTools.Visibility = hasLines ? Visibility.Visible : Visibility.Collapsed;
         var tabWillSwitch = chooseTab && (preferNotes ? TabNotes.IsChecked != true : TabLines.IsChecked != true);
         if (switched && !tabWillSwitch) Motion.FadeIn(Detail, ms: 160);
-        UiText.Set(NotesBtn, "ToolTip", () => s.Notes?.UpdatedAt is { } at ? L.F("纪要更新于 {0:M月d日 HH:mm}", at.ToLocalTime())
+        UiText.Set(NotesBtn, "ToolTip", () => s.Notes?.UpdatedAt is { } at
+            ? L.F("保留已有版本并生成新纪要（当前采用版更新于 {0:M月d日 HH:mm}）", at.ToLocalTime())
             : model.Settings.AiMode == AiEngineMode.CloudApi
                 ? (model.Ai.HasKey ? $"通过在线云端 API（{model.Ai.Describe}）生成纪要" : "在线云端 API 未配置，点击前往「设置 › AI 引擎」")
                 : (model.CliBridgeReady ? $"通过本地 CLI（{CliBridge.FindPreset(model.Settings.CliNotesPreset).Name}）生成纪要" : "本地 CLI 未配置，点击前往设置或手工工坊"));
         var names = SpeakerLabels.Names(s);
-        var builtIn = model.TemplateFor(s).BuiltIn;
+        var builtIn = viewingVer?.TemplateId is { Length: > 0 } vtid
+            ? NoteTemplates.BuiltIn.Any(t => t.Id == vtid)
+            : model.TemplateFor(s).BuiltIn;
         var key = string.Join("|", s.Id, L.Language, model.Settings.AiMode, model.Ai.HasKey, model.Ai.Describe, model.CliBridgeReady, model.Settings.CliNotesPreset, glossaryRevision, builtIn,
+            viewingVer?.Id ?? "", isPreview,
             string.Join(",", names.OrderBy(n => n.Key).Select(n => $"{n.Key}={n.Value}")),
-            s.Notes is { IsEmpty: false } ? System.Text.Json.JsonSerializer.Serialize(s.Notes) : "");
+            displayedNotes is { IsEmpty: false } ? System.Text.Json.JsonSerializer.Serialize(displayedNotes) : "");
         if (key == notesKey && NotesHost.Content != null) { FinishDetail(chooseTab, preferNotes); return; }
         notesKey = key;
         var emptyNotesHint = model.Settings.AiMode == AiEngineMode.CloudApi
@@ -335,9 +348,9 @@ public partial class MainWindow : Window
             : (model.CliBridgeReady
                 ? $"这场会议还没有纪要。点右上角「生成纪要」将自动调用本地 CLI（{CliBridge.FindPreset(model.Settings.CliNotesPreset).Name}）总结，或点「手工工坊」手动回填。"
                 : "这场会议还没有纪要。可在「设置 › AI 引擎」选择本机 CLI 或在线云端 API，也可以直接点「手工工坊」手动整理。");
-        NotesHost.Content = s.Notes is { IsEmpty: false } n
+        NotesHost.Content = displayedNotes is { IsEmpty: false } n
             ? NotesRenderer.Build(n, s.StartedAt, 14, cards: true, names: names, localizeHeadings: builtIn,
-                termCard: BuildTermCard)
+                termCard: isPreview ? null : BuildTermCard)
             : new Border
                 {
                     Style = (Style)FindResource("Panel"),
@@ -363,15 +376,18 @@ public partial class MainWindow : Window
         if (shownSession is not { } session || selected != session.Id) return;
         var run = model.NotesRunFor(session.Id);
         var busy = run != null || model.Notes.GeneratingId == session.Id;
+        var hasAnyNotes = session.Notes is { IsEmpty: false } || currentVersionState.Versions.Count > 0;
         NotesBtn.IsEnabled = WorkshopBtn.IsEnabled = !busy && selected != model.LiveSessionId;
+        AdoptVersionBtn.IsEnabled = !busy;
         NotesBtn.Content = L.T(run?.IsCancelling == true ? "正在取消…" : busy ? "生成中…"
-            : session.Notes is { IsEmpty: false } ? "重新生成" : "生成纪要");
+            : hasAnyNotes ? "生成新版本" : "生成纪要");
         UpdateCliProgressBanner(run != null);
-        NotesHost.Visibility = run != null && session.Notes is not { IsEmpty: false } ? Visibility.Collapsed : Visibility.Visible;
+        NotesHost.Visibility = run != null && !hasAnyNotes ? Visibility.Collapsed : Visibility.Visible;
         if (busy) notesOutcomes.Remove(session.Id);
         var outcome = notesOutcomes.GetValueOrDefault(session.Id);
-        CliDoneBanner.Visibility = outcome == null ? Visibility.Collapsed : Visibility.Visible;
-        if (outcome == null) return;
+        var suppressSuccessBanner = outcome is { Saved: true } && HasActive1ABanner(session.Id);
+        CliDoneBanner.Visibility = outcome == null || suppressSuccessBanner ? Visibility.Collapsed : Visibility.Visible;
+        if (outcome == null || suppressSuccessBanner) return;
         CliDoneText.Text = outcome.Failed ? L.F("纪要生成失败：{0}", outcome.Message) : L.T(outcome.Message);
         CliDoneText.Foreground = outcome.Saved ? Theme.OnAir : outcome.Failed ? (Brush)FindResource("Warn") : Theme.Grey;
     }
@@ -609,7 +625,7 @@ public partial class MainWindow : Window
         var s = model.Store.Get(selected);
         if (s == null || model.TemplateFor(s).Id == tid) return;
         model.Store.SetTemplate(selected, tid == model.Settings.DefaultTemplateId ? null : tid);
-        ShowGlassToast("已切换本场模板，点击「重新生成」即可按新模板整理");
+        CheckSameTemplateHistoryHint(selected, tid);
     }
 
     private void Glossary_Click(object sender, RoutedEventArgs e) => ((App)Application.Current).OpenGlossary();
@@ -950,10 +966,14 @@ public partial class MainWindow : Window
         manualAttempts[id] = attempt;
         notesOutcomes.Remove(id);
         NotesOutcome outcome;
+        NotesImportResult? genResult = null;
         try
         {
-            var result = isCloud ? await model.GenerateNotesViaCloudAsync(id) : await model.GenerateNotesViaCliAsync(id);
-            outcome = result.Success ? new(true, "纪要已保存") : new(false, result.Message, Failed: true);
+            genResult = isCloud ? await model.GenerateNotesViaCloudAsync(id) : await model.GenerateNotesViaCliAsync(id);
+            if (genResult.Success) OnGeneratedVersionResult(id, genResult);
+            outcome = genResult.Success
+                ? new(true, !genResult.IsAdopted && genResult.VersionSeq > 0 ? $"已生成新版本 v{genResult.VersionSeq}（原采用版已保留）" : "纪要已保存")
+                : new(false, genResult.Message, Failed: true);
         }
         catch (OperationCanceledException)
         {
@@ -963,7 +983,20 @@ public partial class MainWindow : Window
         manualAttempts.Remove(id);
         if (model.NotesRunFor(id) != null) return;
         notesOutcomes[id] = outcome;
-        if (selected == id) RefreshNotesControls();
+        if (selected == id)
+        {
+            if (genResult?.Success == true)
+            {
+                notesKey = "";
+                versionBarSignature = null;
+                activeBannerSignature = null;
+                ShowDetail(id, keepTab: true);
+            }
+            else
+            {
+                RefreshNotesControls();
+            }
+        }
         // Store.Changed already queued the saved notes. Don't redraw the tree or transcript again here.
     }
 
@@ -1040,19 +1073,33 @@ public partial class MainWindow : Window
 
     private void OpenWorkshop(string id)
     {
-        if (NotesWorkshopWindow.ShowFor(this, model, id))
+        var result = NotesWorkshopWindow.ShowForResult(this, model, id);
+        if (result?.Success == true)
         {
+            OnGeneratedVersionResult(id, result);
+            notesOutcomes.Remove(id);
             notesKey = "";
+            versionBarSignature = null;
+            activeBannerSignature = null;
             RefreshList();
             ShowDetail(id, keepTab: true);
             TabNotes.IsChecked = true;
+            if (!result.IsAdopted && result.VersionSeq > 0)
+                ShowGlassToast($"手工工坊已存为新版本 v{result.VersionSeq}（原采用版已保留）");
         }
     }
 
     private void Export_Click(object sender, RoutedEventArgs e)
     {
-        if (selected == null || sender is not Button button) return;
-        var hasNotes = model.Store.Get(selected)?.Notes is { IsEmpty: false };
+        if (sender is Button button) OpenExportMenu(button);
+    }
+
+    private void OpenExportMenu(Button button)
+    {
+        if (selected == null) return;
+        var state = LoadVersionState(selected);
+        var (viewing, active, isPreview) = ResolveDisplayedVersion(selected, state);
+        var hasNotes = (viewing?.Notes ?? model.Store.Get(selected)?.Notes) is { IsEmpty: false };
         var menu = new ContextMenu { PlacementTarget = button, Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
 
         MenuItem SectionHeader(string text) => new()
@@ -1063,6 +1110,33 @@ public partial class MainWindow : Window
             FontWeight = FontWeights.SemiBold,
             Foreground = Theme.Grey,
         };
+
+        if (isPreview && viewing != null && active != null)
+        {
+            var warnBanner = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(0x22, 0xFF, 0x95, 0x00)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0x48, 0xFF, 0x95, 0x00)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(9, 5, 9, 5),
+                Margin = new Thickness(2, 2, 2, 4),
+                Child = new TextBlock
+                {
+                    Text = $"⚠ 将导出当前预览的 v{viewing.Seq}（非当前采用版 v{active.Seq}）",
+                    FontSize = 11,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = new SolidColorBrush(Color.FromRgb(0xA8, 0x5B, 0x00)),
+                    TextWrapping = TextWrapping.Wrap,
+                    MaxWidth = 240,
+                },
+            };
+            menu.Items.Add(warnBanner);
+        }
+        else if (state.Versions.Count >= 2 && active != null)
+        {
+            menu.Items.Add(SectionHeader($"导出当前采用版：{active.DisplayTitle(shortName: true)}"));
+        }
 
         menu.Items.Add(SectionHeader("AI 会议纪要（不含逐字稿）"));
         var formalWord = new MenuItem { Header = "正式会议纪要（Word 表格版 .docx）" };
@@ -1101,7 +1175,7 @@ public partial class MainWindow : Window
 
     private void ExportFormalMinutes(string extension)
     {
-        if (selected == null || model.Store.Snapshot(selected) is not { } s) return;
+        if (selected == null || BuildExportSnapshot(selected, out var viewing, out _, out var isPreview) is not { } s) return;
         if (s.Notes is null or { IsEmpty: true })
         {
             Dialog.Confirm(this, "还没有会议纪要", "这场会议目前只有逐字稿，还没有 AI 总结的纪要。请先点右上角「生成纪要」，或改用「纪要 + 完整逐字稿」导出。", "知道了");
@@ -1109,8 +1183,9 @@ public partial class MainWindow : Window
         }
 
         var meta = FormalMinutesMeta.FromSession(s);
-        var baseName = s.DisplayTitle;
-        var fileStem = baseName.Contains("纪要", StringComparison.Ordinal) ? baseName : baseName + "_会议纪要";
+        var baseName = model.Store.Get(selected)?.DisplayTitle ?? s.DisplayTitle;
+        var suffix = isPreview && viewing != null ? $"_v{viewing.Seq}" : "";
+        var fileStem = (baseName.Contains("纪要", StringComparison.Ordinal) ? baseName : baseName + "_会议纪要") + suffix;
         WriteExportFile(fileStem, extension, tempPath =>
         {
             if (extension == ".docx") File.WriteAllBytes(tempPath, WordExport.CreateFormalMinutes(s, meta));
@@ -1121,8 +1196,10 @@ public partial class MainWindow : Window
 
     private void ExportFullArchive(string extension)
     {
-        if (selected == null || model.Store.Snapshot(selected) is not { } s) return;
-        WriteExportFile(s.DisplayTitle + "_纪要与逐字稿", extension, tempPath =>
+        if (selected == null || BuildExportSnapshot(selected, out var viewing, out _, out var isPreview) is not { } s) return;
+        var baseName = model.Store.Get(selected)?.DisplayTitle ?? s.DisplayTitle;
+        var suffix = isPreview && viewing != null ? $"_v{viewing.Seq}" : "";
+        WriteExportFile(baseName + "_纪要与逐字稿" + suffix, extension, tempPath =>
         {
             if (extension == ".docx") File.WriteAllBytes(tempPath, WordExport.Create(s, model.Settings.IncludeTranslationInExport));
             else if (extension == ".md") File.WriteAllText(tempPath, TranscriptExport.Markdown(s, model.Settings.IncludeTranslationInExport), new System.Text.UTF8Encoding(false));
@@ -1159,6 +1236,7 @@ public partial class MainWindow : Window
         if (id == model.Store.LiveId || model.Store.Get(id) is not { } session) return;
         if (!Dialog.Confirm(this, L.F("删除「{0}」？", session.DisplayTitle), L.T("逐字稿和纪要会一起删掉，删除后无法恢复。"), L.T("删除"), danger: true)) return;
         if (loadedAudioSessionId == id) StopAndCloseAudio();
+        ClearSessionVersionUiState(id);
         LibraryAction(() => model.Store.Delete(id));
         if (selected == id && model.Store.Get(id) == null) selected = null;
         RefreshList();
@@ -1167,12 +1245,18 @@ public partial class MainWindow : Window
     private void HeaderToolbar_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (NotesTools == null) return;
-        var compact = e.NewSize.Width < 760;
+        var compact = e.NewSize.Width < 780;
         Grid.SetRow(NotesTools, compact ? 1 : 0);
         Grid.SetColumn(NotesTools, compact ? 0 : 1);
         Grid.SetColumnSpan(NotesTools, compact ? 2 : 1);
         NotesTools.HorizontalAlignment = compact ? HorizontalAlignment.Left : HorizontalAlignment.Right;
         NotesTools.Margin = compact ? new Thickness(0, 8, 0, 0) : new Thickness(0);
+        if (shownSession is { } s && selected == s.Id && currentVersionState.Versions.Count > 0)
+        {
+            var (viewing, active, isPreview) = ResolveDisplayedVersion(s.Id, currentVersionState);
+            var busy = model.NotesRunFor(s.Id) != null || model.Notes.GeneratingId == s.Id;
+            RenderVersionChrome(s, currentVersionState, viewing, active, isPreview, busy);
+        }
     }
 
     private void Title_LostFocus(object sender, RoutedEventArgs e) => SaveTitle();

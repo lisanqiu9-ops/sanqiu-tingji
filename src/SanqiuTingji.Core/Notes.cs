@@ -487,7 +487,8 @@ public sealed class NotesEngine
 
     /// Each final pass awaits its own result; abandoning a queued manual pass never cancels another pass.
     public async Task<NotesImportResult> Update(string id, bool final, CancellationToken ct,
-        NoteTemplate? selectedTemplate = null, Action<string>? onProgress = null)
+        NoteTemplate? selectedTemplate = null, Action<string>? onProgress = null,
+        bool keepExistingActive = true, IReadOnlyList<NoteTemplate>? customTemplates = null)
     {
         if (final) await updateGate.WaitAsync(ct).ConfigureAwait(false);
         else if (!await updateGate.WaitAsync(0, ct).ConfigureAwait(false))
@@ -662,16 +663,34 @@ public sealed class NotesEngine
             // Check inside the store lock, immediately before committing. Once committed,
             // a later cancel must not turn this successful pass into a reported cancellation.
             onProgress?.Invoke("正在保存纪要…");
-            if (final && !store.TryCommitNotes(id, next, ct))
+            NoteVersion? committedVersion = null;
+            var adopted = true;
+            if (final)
             {
-                Status = State.Failed;
-                return new(false, "纪要未能保存，请检查会议记录是否存在、磁盘空间和写入权限。");
+                var elapsedMs = Math.Max(1, (long)(DateTime.Now - started).TotalMilliseconds);
+                var engineLabel = string.IsNullOrWhiteSpace(ai.Describe) ? "在线云端 API" : ai.Describe;
+                var meta = new NoteVersionMeta(
+                    NoteVersionSource.Cloud,
+                    engineLabel,
+                    template.Id,
+                    template.Name,
+                    lang,
+                    elapsedMs);
+                if (!store.TryCommitNotesVersion(id, next, meta, keepExistingActive, ct, out committedVersion, out adopted, customTemplates))
+                {
+                    Status = State.Failed;
+                    return new(false, "纪要未能保存，请检查会议记录是否存在、磁盘空间和写入权限。");
+                }
             }
             if (!final) store.SetNotes(id, next);
-            if (id == ShownId) Notes = next;
+            if (id == ShownId) Notes = adopted ? next : (store.Get(id)?.Notes ?? next);
             Status = State.Idle;
-            Log.Debug($"notes: {(final ? "final" : "live")} update {lines.Count - from} new lines → {next.Topics.Count} topics in {(int)(DateTime.Now - started).TotalSeconds} s");
-            return new(true, "已通过云端 API 生成纪要", next, next.Topics.Count, next.Conclusions.Count, next.Todos.Count, next.Terms.Count);
+            Log.Debug($"notes: {(final ? "final" : "live")} update {lines.Count - from} new lines → {next.Topics.Count} topics in {(int)(DateTime.Now - started).TotalSeconds} s (v{committedVersion?.Seq ?? 0}, adopted={adopted})");
+            var msg = !adopted && committedVersion != null
+                ? $"已生成新版本 v{committedVersion.Seq}，原采用版已保留"
+                : "已通过云端 API 生成纪要";
+            return new(true, msg, next, next.Topics.Count, next.Conclusions.Count, next.Todos.Count, next.Terms.Count,
+                committedVersion?.Id, committedVersion?.Seq ?? 0, adopted);
         }
         catch (Exception e) when (ct.IsCancellationRequested && e is OperationCanceledException or AiException)
         {

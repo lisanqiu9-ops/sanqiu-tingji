@@ -35,7 +35,8 @@ public static class NotesRenderer
     /// name given since, and owners keep their voice's colour.
     public static UIElement Build(MeetingNotes n, DateTime start, double fontSize = 14, bool cards = false,
         IReadOnlyDictionary<int, string>? names = null, bool localizeHeadings = true,
-        Func<NoteTerm, UIElement?>? termExtra = null, Func<NoteTerm, UIElement>? termCard = null)
+        Func<NoteTerm, UIElement?>? termExtra = null, Func<NoteTerm, UIElement>? termCard = null,
+        Action<string, FrameworkElement>? onSectionBuilt = null)
     {
         TermExtra = termExtra;
         TermCard = termCard;
@@ -46,16 +47,27 @@ public static class NotesRenderer
             var root = new StackPanel();
             if (n.IsEmpty) return root;
 
-            Overview(root, n, k);
-            if (n.Topics.Count > 0) Timeline(root, n, k);
+            void Capture(string key, Action render)
+            {
+                var before = root.Children.Count;
+                render();
+                if (onSectionBuilt != null && root.Children.Count > before && root.Children[^1] is FrameworkElement el)
+                    onSectionBuilt(key, el);
+            }
+
+            Capture("overview", () => Overview(root, n, k));
+            if (n.Topics.Count > 0) Capture("topics", () => Timeline(root, n, k));
             // The template's parts in its order; each style has its own mark.
             foreach (var part in n.Parts().Where(p => p.Items.Count > 0))
-                Section(root, k, localizeHeadings ? L.T(part.Title) : part.Title, part.Items.Count, panel =>
+            {
+                var p = part;
+                var partKey = string.IsNullOrWhiteSpace(p.Key) ? p.Title : p.Key;
+                Capture("part:" + partKey, () => Section(root, k, localizeHeadings ? L.T(p.Title) : p.Title, p.Items.Count, panel =>
                 {
-                    for (var i = 0; i < part.Items.Count; i++)
+                    for (var i = 0; i < p.Items.Count; i++)
                     {
-                        var it = part.Items[i];
-                        var mark = part.Style switch
+                        var it = p.Items[i];
+                        var mark = p.Style switch
                         {
                             "check" => Check(k),
                             "todo" => Box(k),
@@ -64,15 +76,16 @@ public static class NotesRenderer
                         };
                         panel.Children.Add(Item(k, mark, it.Text, it.Owner, it.T, top: i == 0 ? 0 : 7, due: it.Due));
                     }
-                });
+                }));
+            }
             if (n.Terms.Count > 0)
-                Section(root, k, L.T("人名与术语"), n.Terms.Count, panel =>
+                Capture("terms", () => Section(root, k, L.T("人名与术语"), n.Terms.Count, panel =>
                 {
                     var wrap = new WrapPanel();
                     foreach (var t in NoteTerm.Ordered(n.Terms))
                         wrap.Children.Add(TermCard != null ? TermCard(t) : Term(k, t, TermExtra?.Invoke(t)));
                     panel.Children.Add(wrap);
-                });
+                }));
             return SelectableText.MakeSelectable(root);
         }
         finally

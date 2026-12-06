@@ -25,7 +25,10 @@ public sealed record NotesImportResult(
     int TopicCount = 0,
     int ConclusionCount = 0,
     int TodoCount = 0,
-    int TermCount = 0);
+    int TermCount = 0,
+    string? VersionId = null,
+    int VersionSeq = 0,
+    bool IsAdopted = true);
 
 /// Pluggable runner for automating no-API notes generation (e.g., local subscription CLI or local bridge).
 public interface INotesRunner
@@ -238,7 +241,10 @@ public static class NotesWorkshop
         string rawReply,
         NoteTemplate? template = null,
         string language = "Simplified Chinese",
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        NoteVersionMeta? versionMeta = null,
+        bool keepExistingActive = true,
+        IReadOnlyList<NoteTemplate>? customTemplates = null)
     {
         ct.ThrowIfCancellationRequested();
         var snapshot = store.Snapshot(sessionId);
@@ -249,9 +255,19 @@ public static class NotesWorkshop
         ct.ThrowIfCancellationRequested(); // After this check a valid result commits; don't report cancellation after saving.
         if (!result.Success || result.Notes == null) return result;
 
-        if (!store.TryCommitNotes(sessionId, result.Notes, ct))
+        var meta = versionMeta ?? new NoteVersionMeta(
+            NoteVersionSource.Workshop,
+            "手工工坊回填",
+            template?.Id ?? result.Notes.TemplateId ?? snapshot.TemplateId,
+            template?.Name,
+            language);
+        if (!store.TryCommitNotesVersion(sessionId, result.Notes, meta, keepExistingActive, ct, out var ver, out var adopted, customTemplates))
             return new NotesImportResult(false, "纪要未能保存，请检查会议记录是否存在、磁盘空间和写入权限。");
-        return result;
+
+        var msg = !adopted && ver != null
+            ? $"已保存新版本 v{ver.Seq}（原采用版已保留）：{result.TopicCount} 个议题，{result.ConclusionCount} 条结论，{result.TodoCount} 项待办。"
+            : result.Message;
+        return result with { Message = msg, VersionId = ver?.Id, VersionSeq = ver?.Seq ?? 0, IsAdopted = adopted };
     }
 
     /// Runs the full prompt package (including chunked map/reduce for long meetings) via a local runner.
@@ -264,15 +280,26 @@ public static class NotesWorkshop
         string language = "Simplified Chinese",
         int maxChunkChars = DefaultChunkLimit,
         Action<string>? onProgress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? engineLabel = null,
+        bool keepExistingActive = true,
+        IReadOnlyList<NoteTemplate>? customTemplates = null)
     {
         // Even a synchronous runner must not pull snapshot, glossary, or persistence onto the UI.
         await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        var watch = Stopwatch.StartNew();
         onProgress?.Invoke("正在准备逐字稿和词库…");
         NotesImportResult Save(string reply)
         {
             onProgress?.Invoke("正在保存纪要…");
-            return ImportReply(store, sessionId, reply, template, language, ct);
+            var meta = new NoteVersionMeta(
+                NoteVersionSource.Cli,
+                string.IsNullOrWhiteSpace(engineLabel) ? "本地 CLI" : engineLabel.Trim(),
+                template?.Id,
+                template?.Name,
+                language,
+                watch.ElapsedMilliseconds);
+            return ImportReply(store, sessionId, reply, template, language, ct, meta, keepExistingActive, customTemplates);
         }
         async Task<string> Run(string prompt)
         {

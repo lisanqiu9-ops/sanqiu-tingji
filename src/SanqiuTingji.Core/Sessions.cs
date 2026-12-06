@@ -315,7 +315,11 @@ public sealed partial class SessionStore
         }
         finally
         {
-            if (removed) Changed?.Invoke();
+            if (removed)
+            {
+                lock (saveWriter) ClearVersionCache(id);
+                Changed?.Invoke();
+            }
         }
     }
 
@@ -365,6 +369,7 @@ public sealed partial class SessionStore
                     current.Notes = notes;
                     // Keep concurrent unrelated edits dirty: their scheduled save uses the new notes.
                 }
+                SyncActiveNotesVersionLocked(id);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {

@@ -21,20 +21,23 @@ public sealed class NotesWorkshopWindow : Window
     private readonly Dictionary<int, string> partialReplies = new();
     private int currentChunk;
     private bool inMergeMode;
-    private bool imported;
+    private NotesImportResult? importResult;
 
-    public static bool ShowFor(Window? owner, AppModel model, string sessionId)
+    public static bool ShowFor(Window? owner, AppModel model, string sessionId) =>
+        ShowForResult(owner, model, sessionId)?.Success == true;
+
+    public static NotesImportResult? ShowForResult(Window? owner, AppModel model, string sessionId)
     {
         var snap = model.Store.Snapshot(sessionId);
         if (snap == null || snap.Lines.Count == 0)
         {
             Dialog.Confirm(owner, "暂无逐字稿", "这场会议还没有识别到语音内容，录完或导入音视频后再生成纪要。", "确定");
-            return false;
+            return null;
         }
         var win = new NotesWorkshopWindow(model, snap) { Owner = owner?.IsVisible == true ? owner : null };
         if (win.Owner == null) win.WindowStartupLocation = WindowStartupLocation.CenterScreen;
         win.ShowDialog();
-        return win.imported;
+        return win.importResult;
     }
 
     private NotesWorkshopWindow(AppModel model, Session snapshot)
@@ -336,14 +339,15 @@ public sealed class NotesWorkshopWindow : Window
             return;
         }
 
-        var result = NotesWorkshop.ImportReply(model.Store, sessionId, raw, template);
+        var result = NotesWorkshop.ImportReply(model.Store, sessionId, raw, template,
+            keepExistingActive: true, customTemplates: model.MyTemplates.ToList());
         if (!result.Success)
         {
             SetStatus(result.Message, warn: true);
             return;
         }
         model.Notes.Show(sessionId);
-        imported = true;
+        importResult = result;
         Close();
     }
 

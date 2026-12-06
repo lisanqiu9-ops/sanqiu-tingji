@@ -519,6 +519,45 @@
                                                    AutomationProperties.LiveSetting="Polite"/>
                                     </Border>
 
+                                    <!-- Single-version quiet metadata strip (shown only when exactly 1 version exists) -->
+                                    <DockPanel x:Name="SingleVersionStrip" DockPanel.Dock="Top" Visibility="Collapsed" Margin="4,0,10,10">
+                                        <TextBlock x:Name="SingleVersionRightHint" DockPanel.Dock="Right" Text="仅 1 个版本 · 再次生成将自动保留本版"
+                                                   Foreground="{StaticResource Faint}" FontSize="11.5" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                                        <StackPanel x:Name="SingleVersionLeft" Orientation="Horizontal" VerticalAlignment="Center"/>
+                                    </DockPanel>
+
+                                    <!-- Multi-version Liquid Glass capsule bar (shown when 2+ versions exist) -->
+                                    <Border x:Name="VersionBar" DockPanel.Dock="Top" Visibility="Collapsed"
+                                            BorderBrush="{StaticResource GlassRim}" BorderThickness="1" CornerRadius="13"
+                                            Margin="0,0,6,10" Padding="6,5">
+                                        <Border.Background>
+                                            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                                <GradientStop Color="#B8FFFFFF" Offset="0"/>
+                                                <GradientStop Color="#96F3F7FD" Offset="1"/>
+                                            </LinearGradientBrush>
+                                        </Border.Background>
+                                        <Border.Effect>
+                                            <DropShadowEffect BlurRadius="14" ShadowDepth="2" Direction="270" Opacity="0.05" Color="#0E1D3B"/>
+                                        </Border.Effect>
+                                        <DockPanel LastChildFill="True">
+                                            <StackPanel x:Name="VersionBarActions" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                                                <Button x:Name="AdoptVersionBtn" Content="设为当前" Style="{StaticResource SoftPrimaryBtn}"
+                                                        Padding="10,4.5" Margin="0,0,6,0" Visibility="Collapsed" Click="AdoptVersion_Click"
+                                                        ToolTip="将当前预览的版本设为正式采用版（不会删除其他版本）"/>
+                                                <Button x:Name="CompareVersionsBtn" Content="⇄ 对比" Style="{StaticResource Btn}"
+                                                        FontSize="12" Padding="10,4.5" Margin="0,0,6,0" Click="CompareVersions_Click"
+                                                        ToolTip="打开独立双栏窗口并排对比任意两个版本"/>
+                                                <Button x:Name="MoreVersionBtn" Content="···" Style="{StaticResource Btn}"
+                                                        FontSize="12" Padding="8,4.5" Click="MoreVersion_Click"
+                                                        ToolTip="重命名标签、导出此版本或删除此版本"/>
+                                            </StackPanel>
+                                            <StackPanel x:Name="VersionChipsHost" Orientation="Horizontal" VerticalAlignment="Center"/>
+                                        </DockPanel>
+                                    </Border>
+
+                                    <!-- Unified single action banner host (1A new version > same-template guard > preview notice) -->
+                                    <ContentControl x:Name="VersionActionBannerHost" DockPanel.Dock="Top" Visibility="Collapsed" Margin="0,0,6,11"/>
+
                                     <ScrollViewer x:Name="NotesScroll" VerticalScrollBarVisibility="Auto" FocusVisualStyle="{x:Null}">
                                         <ContentControl x:Name="NotesHost" Margin="0,0,6,0"/>
                                     </ScrollViewer>
