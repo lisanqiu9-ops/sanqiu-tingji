@@ -64,17 +64,24 @@ public static class Demo
             Them(8, 1735, 1, "I'll ask the infra team to look at it today. Let's also sync the release notes with marketing.",
                 "我今天找运维看一下。另外发布说明也要和市场部同步。"),
         ];
+        List<UserNote> userNotes =
+        [
+            new() { Id = "u1", T = 795, Text = "网关超时阈值由 3 秒调整为 15 秒，Daniel 确认周五 18:00 前完成灰度配置。", CreatedAt = start.AddSeconds(795).ToUniversalTime() },
+            new() { Id = "u2", T = 1520, Text = "？确认压测窗口是否需要同步冻结测试环境其他团队发布，避免误报超时。", CreatedAt = start.AddSeconds(1520).ToUniversalTime() },
+            new() { Id = "u3", T = null, Text = "群里补发：上线后监控告警值班由 Daniel 和 Priya 轮值前两天。", CreatedAt = start.AddMinutes(35).ToUniversalTime() },
+        ];
         var template = NoteTemplates.Find("weekly", []);
-        var notes = NotesPrompt.Parse(WeeklyNotes(), lines.Select(l => l.T).ToList(), 0, template)!;
+        var notes = NotesPrompt.Parse(WeeklyNotes(), lines.Select(l => l.T).ToList(), 0, template, userNotes.Select(n => n.T).ToList())!;
         notes.TemplateId = "weekly";
         notes.Covered = lines.Count;
+        notes.UsedUserNotes = userNotes.Count;
         notes.UpdatedAt = start.AddMinutes(32).ToUniversalTime();
         notes.Final = true;
         return new Session
         {
             Id = IdOf(start), Title = Session.DefaultTitle(start.ToUniversalTime()),
             StartedAt = start.ToUniversalTime(), EndedAt = start.AddMinutes(32).ToUniversalTime(),
-            Lines = lines, Notes = notes, TemplateId = "weekly",
+            Lines = lines, UserNotes = userNotes, Notes = notes, TemplateId = "weekly",
             VoiceNames = new() { ["1"] = "Daniel", ["2"] = "Priya" },
         };
     }
@@ -94,9 +101,11 @@ public static class Demo
                {"start": 1510, "title": "风险与发布", "summary": "测试环境不稳，发布说明待同步。", "points": [{"text": "测试环境本周持续不稳定", "evidence": ["L7"]}, {"text": "发布说明需与市场部同步", "evidence": ["L8"]}]}],
              "progress": [{"text": "登录模块回归测试全部通过", "evidence": ["L1"]}, {"text": "支付接口联调完成约 80%", "evidence": ["L2"]}],
              "next": [{"text": "接完退款流程", "evidence": ["L3"]}, {"text": "周末完成压测", "due": "{{Day(sunday)}}", "evidence": ["L5"]}],
-             "risks": [{"text": "测试环境不稳定，可能拖慢压测", "owner": "Priya", "evidence": ["L7"]}],
-             "conclusions": [{"text": "上线日期维持{{Day(monday)}}", "evidence": ["L6"]}],
-             "todos": [{"text": "修改网关超时配置", "owner": "Daniel", "due": "{{Day(friday)}}", "evidence": ["L5"]},
+             "risks": [{"text": "测试环境不稳定，可能拖慢压测", "owner": "Priya", "evidence": ["L7"]},
+                       {"text": "待确认压测期间是否需要冻结测试环境其他团队发布", "evidence": ["N2"]}],
+             "conclusions": [{"text": "上线日期维持{{Day(monday)}}", "evidence": ["L6"]},
+                             {"text": "网关超时阈值由 3 秒调整为 15 秒，上线后前两天由 Daniel 与 Priya 轮值监控告警", "evidence": ["N1", "N3"]}],
+             "todos": [{"text": "修改网关超时配置（3 秒调至 15 秒，周五 18:00 前灰度）", "owner": "Daniel", "due": "{{Day(friday)}}", "evidence": ["L5", "N1"]},
                        {"text": "整理压测报告", "owner": "你", "due": "{{Day(sunday)}}", "evidence": ["L6"]},
                        {"text": "找运维排查测试环境", "owner": "Daniel", "due": "{{Today:M月d日}}（今天）", "evidence": ["L8"]},
                        {"text": "与市场部同步发布说明", "owner": "Priya", "evidence": ["L8"]}],

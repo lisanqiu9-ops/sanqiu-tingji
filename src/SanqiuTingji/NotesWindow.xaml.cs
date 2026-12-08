@@ -17,6 +17,10 @@ public partial class NotesWindow : Window
     private string? sessionId;
     private MeetingEndWatch.Pending? pending;
     private bool placed;
+    private bool jotInputActive;
+    private IntPtr jotPrevForeground;
+    private static readonly Brush JotFrameIdleBorder = FrozenA(0x26, 0x16, 0x28, 0x4C);
+    private static readonly Brush JotFrameFocusBorder = FrozenA(0xFF, 0x00, 0x7A, 0xFF);
 
     public NotesWindow(AppModel model)
     {
@@ -29,8 +33,10 @@ public partial class NotesWindow : Window
             Native.MakeNonActivating(this);
             ApplyCapturable();
         };
+        Deactivated += (_, _) => ExitJotInput(restoreForeground: false);
         Header.MouseLeftButtonDown += (_, e) =>
         {
+            ExitJotInput(restoreForeground: false);
             if (e.ButtonState == MouseButtonState.Pressed) DragMove();
         };
         SubBar.SizeChanged += (_, _) => FitSubBar();
@@ -131,6 +137,8 @@ public partial class NotesWindow : Window
         ReadyPanel.Visibility = Visibility.Visible;
         SubBar.Visibility = Visibility.Collapsed;
         LinesScroll.Visibility = Visibility.Hidden;
+        QuickJotDock.Visibility = Visibility.Collapsed;
+        ExitJotInput(restoreForeground: false);
         ApplyPill(PillState.Idle, "未开始", DateTime.Now.ToString("HH:mm"));
         clock.Stop();
         StopBtn.Visibility = Visibility.Collapsed;
@@ -159,6 +167,7 @@ public partial class NotesWindow : Window
         SubBar.Visibility = Visibility.Visible;
         StartBtn.Visibility = Visibility.Collapsed;
         LinesScroll.Visibility = Visibility.Visible;
+        QuickJotDock.Visibility = Visibility.Visible;
         var first = !placed;
         if (first)
         {
@@ -169,10 +178,12 @@ public partial class NotesWindow : Window
         {
             sessionId = model.LiveSessionId;
             lines.Clear();
+            QuickJotBox.Text = "";
             UpdateLineCount();
             LivePanel.Visibility = Visibility.Collapsed;
             EndBanner.Visibility = Visibility.Collapsed;
         }
+        UpdateQuickJotClock();
         RenderListening();
         StopBtn.Visibility = Visibility.Visible;
         clock.Start();
@@ -189,9 +200,11 @@ public partial class NotesWindow : Window
         ReadyPanel.Visibility = Visibility.Collapsed;
         SubBar.Visibility = Visibility.Visible;
         LinesScroll.Visibility = Visibility.Visible;
-        if (model.Store.Snapshot(id) is { } s) LineVM.Sync(lines, s, model.Settings.TranslationOn, model.Meeting is { } m ? m.Shown : null);
+        QuickJotDock.Visibility = Visibility.Visible;
+        if (model.Store.Snapshot(id) is { } s) LineVM.SyncLiveStream(lines, s, model.Settings.TranslationOn, model.Meeting is { } m ? m.Shown : null);
         EmptyHint.Visibility = lines.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         UpdateLineCount();
+        UpdateQuickJotClock();
         ApplyPill(PillState.Listening, "收听中", "00:58");
         RenderPrivacyToggle(hidden: false);
     }
@@ -275,17 +288,141 @@ public partial class NotesWindow : Window
         StartBtn.Visibility = Visibility.Visible;
         LivePanel.Visibility = Visibility.Collapsed;
         EndBanner.Visibility = Visibility.Collapsed;
+        var kept = sessionId != null && model.Store.Get(sessionId) != null;
+        QuickJotDock.Visibility = kept ? Visibility.Visible : Visibility.Collapsed;
+        if (kept) UpdateQuickJotClock();
+        else ExitJotInput(restoreForeground: false);
     }
 
     private void Tick()
     {
         ClockText.Text = TranscriptExport.Clock(model.ElapsedSeconds);
+        UpdateQuickJotClock();
         if (pending != null)
         {
             var left = Math.Max(0, (int)(pending.Deadline - DateTime.Now).TotalSeconds);
             var why = pending.Reason is MeetingEndWatch.Reason.AppLeft a ? L.F("看起来 {0} 的会议已经结束", a.Name) : L.T("已经有一阵没人说话了");
             UiText.Set(EndText, "Text", () => L.F("{0}，{1} 秒后自动结束本场记录。", why, left));
         }
+    }
+
+    private void UpdateQuickJotClock()
+    {
+        if (QuickJotClock == null) return;
+        if (sessionId != null && model.Store.Get(sessionId) is { } s)
+        {
+            QuickJotClock.Text = model.IsListening
+                ? NotesPrompt.ClockAt(s.StartedAt.ToLocalTime(), model.ElapsedSeconds)
+                : L.T("补充");
+        }
+        else
+        {
+            QuickJotClock.Text = DateTime.Now.ToString("HH:mm");
+        }
+    }
+
+    private void EnterJotInput()
+    {
+        if (!jotInputActive)
+        {
+            jotPrevForeground = Native.BeginFloatingInput(this);
+            jotInputActive = true;
+        }
+        QuickJotFrame.BorderBrush = JotFrameFocusBorder;
+        QuickJotFocusHint.Visibility = Visibility.Visible;
+        QuickJotBox.Focus();
+        Keyboard.Focus(QuickJotBox);
+    }
+
+    private void ExitJotInput(bool restoreForeground)
+    {
+        var prev = jotPrevForeground;
+        jotPrevForeground = IntPtr.Zero;
+        if (jotInputActive)
+        {
+            jotInputActive = false;
+            QuickJotFrame.BorderBrush = JotFrameIdleBorder;
+            QuickJotFocusHint.Visibility = Visibility.Collapsed;
+            Keyboard.ClearFocus();
+            Native.EndFloatingInput(this, restoreForeground ? prev : IntPtr.Zero);
+        }
+        else if (restoreForeground && prev != IntPtr.Zero)
+        {
+            Native.EndFloatingInput(this, prev);
+        }
+    }
+
+    private void QuickJotFrame_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.OriginalSource is DependencyObject d && FindAncestorButton(d) != null) return;
+        EnterJotInput();
+    }
+
+    private void QuickJotBox_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (!jotInputActive) EnterJotInput();
+    }
+
+    private static System.Windows.Controls.Button? FindAncestorButton(DependencyObject? d)
+    {
+        while (d != null)
+        {
+            if (d is System.Windows.Controls.Button b) return b;
+            d = VisualTreeHelper.GetParent(d);
+        }
+        return null;
+    }
+
+    private void QuickJotBox_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
+    {
+        var text = QuickJotBox.Text;
+        QuickJotPlaceholder.Visibility = string.IsNullOrEmpty(text) ? Visibility.Visible : Visibility.Collapsed;
+        QuickJotSendBtn.IsEnabled = !string.IsNullOrWhiteSpace(text) && sessionId != null;
+    }
+
+    private void QuickJotBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            ExitJotInput(restoreForeground: true);
+            return;
+        }
+        if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift)
+        {
+            e.Handled = true;
+            var caret = QuickJotBox.CaretIndex;
+            QuickJotBox.Text = QuickJotBox.Text.Insert(caret, Environment.NewLine);
+            QuickJotBox.CaretIndex = caret + Environment.NewLine.Length;
+            return;
+        }
+        if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None)
+        {
+            e.Handled = true;
+            SubmitQuickJot(restoreFocus: true);
+        }
+    }
+
+    private void QuickJotSend_Click(object sender, RoutedEventArgs e) => SubmitQuickJot(restoreFocus: true);
+
+    private void SubmitQuickJot(bool restoreFocus)
+    {
+        if (sessionId is not { } id) return;
+        var text = QuickJotBox.Text.Trim();
+        if (text.Length == 0)
+        {
+            if (restoreFocus) ExitJotInput(restoreForeground: true);
+            return;
+        }
+        double? atSec = model.IsListening && model.LiveSessionId == id ? model.ElapsedSeconds : null;
+        var saved = model.Store.AddUserNote(id, text, atSec);
+        if (saved != null)
+        {
+            QuickJotBox.Text = "";
+            OnLine(id);
+            LinesScroll.ScrollToEnd();
+        }
+        if (restoreFocus) ExitJotInput(restoreForeground: true);
     }
 
     public void ShowEndPending(MeetingEndWatch.Pending? p)
@@ -308,7 +445,7 @@ public partial class NotesWindow : Window
         SpeakerNameWindow.Ask(at, number, current, name =>
         {
             model.RenameVoice(id, voice, name);
-            if (model.Store.Snapshot(id) is { } s) LineVM.Sync(lines, s, model.Settings.TranslationOn, model.Meeting is { } m ? m.Shown : null);
+            if (model.Store.Snapshot(id) is { } s) LineVM.SyncLiveStream(lines, s, model.Settings.TranslationOn, model.Meeting is { } m ? m.Shown : null);
         }, hideFromCaptures: model.Settings.HideFromCaptures);
     }
 
@@ -316,14 +453,23 @@ public partial class NotesWindow : Window
     {
         if (sessionId == null) return;
         var atBottom = LinesScroll.VerticalOffset >= LinesScroll.ScrollableHeight - 30;
-        if (model.Store.Snapshot(sessionId) is { } s) LineVM.Sync(lines, s, model.Settings.TranslationOn, model.Meeting is { } m ? m.Shown : null);
+        if (model.Store.Snapshot(sessionId) is { } s) LineVM.SyncLiveStream(lines, s, model.Settings.TranslationOn, model.Meeting is { } m ? m.Shown : null);
         EmptyHint.Visibility = lines.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         UpdateLineCount();
+        UpdateQuickJotClock();
         if (atBottom) LinesScroll.ScrollToEnd();
     }
 
-    private void UpdateLineCount() =>
-        LinesCountText.Text = lines.Count > 0 ? $"· {lines.Count} 句" : "";
+    private void UpdateLineCount()
+    {
+        var lineCount = lines.Count(x => !x.IsUserNote);
+        var noteCount = lines.Count(x => x.IsUserNote);
+        if (lineCount == 0 && noteCount == 0) { LinesCountText.Text = ""; return; }
+        var parts = new List<string>(2);
+        if (lineCount > 0) parts.Add($"{lineCount} 句");
+        if (noteCount > 0) parts.Add($"{noteCount} 条速记");
+        LinesCountText.Text = "· " + string.Join(" · ", parts);
+    }
 
     private void OnSubtitle(MeetingController.Subtitle s)
     {
@@ -352,6 +498,7 @@ public partial class NotesWindow : Window
 
     private void Hide_Click(object sender, RoutedEventArgs e)
     {
+        ExitJotInput(restoreForeground: false);
         Hide();
         if (model.IsListening) ((App)Application.Current).PanelHidden();
     }

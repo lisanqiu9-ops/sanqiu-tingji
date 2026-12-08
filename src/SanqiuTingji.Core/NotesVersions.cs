@@ -41,7 +41,9 @@ public sealed class NoteVersion
     /// Reserved for optional per-run focus angle instructions.
     public string? PromptAngle { get; set; }
     public int CoveredLines { get; set; }
-    /// Short SHA-256 fingerprint of transcript lines when generated, used to surface "逐字稿有更新".
+    /// Number of user notes included when this version was generated (absent when 0).
+    public int? UserNoteCount { get; set; }
+    /// Short SHA-256 fingerprint of transcript lines (and user notes when present), used to surface "逐字稿/手记有更新".
     public string? TranscriptHash { get; set; }
     public long? DurationMs { get; set; }
     public MeetingNotes Notes { get; set; } = new();
@@ -199,6 +201,28 @@ public sealed partial class SessionStore
         return Convert.ToHexString(sha.GetHashAndReset())[..16].ToLowerInvariant();
     }
 
+    /// Deterministic fingerprint covering both transcript lines and user notes.
+    /// Identical to <see cref="ComputeTranscriptHash"/> when there are no user notes so existing versions stay valid.
+    public static string ComputeSourceHash(IReadOnlyList<TranscriptLine> lines, IReadOnlyList<UserNote>? userNotes)
+    {
+        if (userNotes == null || userNotes.Count == 0) return ComputeTranscriptHash(lines);
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        sha.AppendData(Encoding.UTF8.GetBytes($"n={lines.Count};u={userNotes.Count}\n"));
+        for (var i = 0; i < lines.Count; i++)
+        {
+            sha.AppendData(Encoding.UTF8.GetBytes(lines[i].Src ?? ""));
+            sha.AppendData([(byte)'\n']);
+        }
+        sha.AppendData(Encoding.UTF8.GetBytes("---USER-NOTES---\n"));
+        for (var i = 0; i < userNotes.Count; i++)
+        {
+            var n = userNotes[i];
+            var ts = n.T is { } sec ? sec.ToString("F2", System.Globalization.CultureInfo.InvariantCulture) : "";
+            sha.AppendData(Encoding.UTF8.GetBytes($"{ts}|{n.Text}\n"));
+        }
+        return Convert.ToHexString(sha.GetHashAndReset())[..16].ToLowerInvariant();
+    }
+
     private void ClearVersionCache(string sessionId) => versionCache.Remove(sessionId);
 
     /// Lazy-loads a meeting's version list without writing to disk for legacy single-note sessions.
@@ -322,7 +346,8 @@ public sealed partial class SessionStore
                 Language = string.IsNullOrWhiteSpace(meta.Language) ? "Simplified Chinese" : meta.Language,
                 PromptAngle = string.IsNullOrWhiteSpace(meta.PromptAngle) ? null : meta.PromptAngle.Trim(),
                 CoveredLines = notes.Covered > 0 ? notes.Covered : snap.Lines.Count,
-                TranscriptHash = ComputeTranscriptHash(snap.Lines),
+                UserNoteCount = snap.UserNotes is { Count: > 0 } un ? un.Count : null,
+                TranscriptHash = ComputeSourceHash(snap.Lines, snap.UserNotes),
                 DurationMs = meta.DurationMs is > 0 ? meta.DurationMs : null,
                 Notes = CloneNotes(notes),
             };
@@ -598,7 +623,9 @@ public sealed partial class SessionStore
         return s == null ? null : new Session
         {
             Id = s.Id, Title = s.Title, StartedAt = s.StartedAt, EndedAt = s.EndedAt, CreatedAt = s.CreatedAt,
-            Lines = s.Lines.ToList(), RecordedSeconds = s.RecordedSeconds, HasAudio = s.HasAudio,
+            Lines = s.Lines.ToList(),
+            UserNotes = s.UserNotes is { Count: > 0 } un ? un.Select(n => n.Clone()).ToList() : null,
+            RecordedSeconds = s.RecordedSeconds, HasAudio = s.HasAudio,
             Notes = s.Notes, Renamed = s.Renamed, TemplateId = s.TemplateId,
             VoiceNames = s.VoiceNames == null ? null : new(s.VoiceNames),
             VoiceGuesses = s.VoiceGuesses == null ? null : new(s.VoiceGuesses),

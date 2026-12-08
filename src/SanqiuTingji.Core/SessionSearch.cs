@@ -8,7 +8,9 @@ public static class SessionSearch
         query = query.Trim();
         if (query.Length == 0) return true;
         bool Contains(string? text) => text?.Contains(query, StringComparison.OrdinalIgnoreCase) == true;
-        if (Contains(session.DisplayTitle) || session.Lines.Any(l => Contains(l.Src) || Contains(l.Dst))) return true;
+        if (Contains(session.DisplayTitle)
+            || session.Lines.Any(l => Contains(l.Src) || Contains(l.Dst))
+            || (session.UserNotes?.Any(n => Contains(n.Text)) == true)) return true;
         if (session.Notes is not { } written) return false;
         var notes = SpeakerLabels.WithNames(written, SpeakerLabels.Names(session));
         return Contains(notes.Title) || Contains(notes.Summary)

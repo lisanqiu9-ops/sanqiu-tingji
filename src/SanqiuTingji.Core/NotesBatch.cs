@@ -13,12 +13,32 @@ internal static class NotesBatch
     private const int MaxResultChars = 6000;
     private const int PartNoteReserve = 220;
     private const string Merge = "\nOrdered partial notes (JSON), earliest first. Merge these into coherent, deduplicated full meeting notes. Preserve original L evidence ids and seconds from the original meeting start, never rebase times. Preserve all template sections, concrete figures, viewpoints, decisions, owners, and deadlines. Stay strictly faithful to the partial notes: do not invent unmentioned facts, workflows, reviews, owners, or exact dates, and do not upgrade an open discussion or proposal into a confirmed decision.\n";
+    private const string MergeWithUserNotes = "\nOrdered partial notes (JSON), earliest first. Merge these into coherent, deduplicated full meeting notes. Preserve original L and N evidence ids and seconds from the original meeting start, never rebase times. Ensure every substantive point in the user's own notes (N1..Nk) is accurately reflected and used to resolve ASR errors, while keeping question/tentative notes out of confirmed decisions. Preserve all template sections, concrete figures, viewpoints, decisions, owners, and deadlines.\n";
 
     private sealed record Chunk(int StartLine, int EndLine, string Text);
 
     private static string OutputInstruction(bool largeBudget) => largeBudget
         ? "\nSummarize this segment thoroughly according to the template specification. Retain every template section, concrete facts, figures, viewpoints, decisions, owners, deadlines, and original evidence ids. Output compact minified JSON without extra indentation or line breaks.\n"
         : "\nKeep the entire JSON under 4500 characters (hard limit 6000), output compact minified JSON without extra indentation or line breaks, and retain every template section, concrete facts, figures, decisions, owners, deadlines, and original evidence ids.\n";
+
+    internal static List<int> SelectUserNotesForRange(IReadOnlyList<UserNote>? userNotes, double minT, double maxT, bool includeUntimed)
+    {
+        var ids = new List<int>();
+        if (userNotes == null || userNotes.Count == 0) return ids;
+        for (var i = 0; i < userNotes.Count; i++)
+        {
+            var t = userNotes[i].T;
+            if (t == null)
+            {
+                if (includeUntimed) ids.Add(i + 1);
+            }
+            else if (t.Value >= minT && t.Value <= maxT)
+            {
+                ids.Add(i + 1);
+            }
+        }
+        return ids;
+    }
 
     internal static async Task<MeetingNotes> Generate(
         IReadOnlyList<TranscriptLine> lines,
@@ -31,16 +51,20 @@ internal static class NotesBatch
         CancellationToken ct = default,
         string glossary = "",
         int maxPromptChars = MaxPromptChars,
-        Action<string>? onProgress = null)
+        Action<string>? onProgress = null,
+        IReadOnlyList<UserNote>? userNotes = null)
     {
         ct.ThrowIfCancellationRequested();
         var budget = Math.Max(MaxPromptChars, maxPromptChars);
         var largeBudget = budget > MaxPromptChars;
         var numbers = SpeakerLabels.Numbers(lines);
         var suffix = string.IsNullOrEmpty(glossary) ? "" : glossary;
-        var promptHead = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, true, names, template, start, "", numbers, ct);
+        var hasUserNotes = userNotes is { Count: > 0 };
+        var mergeText = hasUserNotes ? MergeWithUserNotes : Merge;
+        var promptHead = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, true, names, template, start, "", numbers, ct,
+            userNotesOverride: hasUserNotes ? "[N1 补充] x" : null);
         var output = OutputInstruction(largeBudget);
-        var overhead = Math.Max(Merge.Length, PartNoteReserve);
+        var overhead = Math.Max(mergeText.Length, PartNoteReserve);
 
         // Two maximum-size child replies (plus "\n\n" separator) must fit at every reduction level.
         var capacity = budget - promptHead.Length - output.Length - suffix.Length - overhead;
@@ -51,6 +75,18 @@ internal static class NotesBatch
             capacity = budget - promptHead.Length - output.Length - suffix.Length - overhead;
         }
         if (capacity < 2 * MaxResultChars + 2) throw new AiException(AiFailure.Parse);
+
+        // Reserve bounded budget for user notes so both map chunks and reduce merges stay strictly within budget.
+        var userNotesBudget = 0;
+        var fullUserNotesText = "";
+        if (hasUserNotes)
+        {
+            var fullRaw = NotesPrompt.FormatUserNotes(userNotes);
+            var availableForNotes = Math.Max(0, capacity - (2 * MaxResultChars + 2));
+            userNotesBudget = Math.Min(fullRaw.Length, Math.Min(Math.Max(1200, budget / 5), availableForNotes));
+            fullUserNotesText = userNotesBudget > 0 ? NotesPrompt.FormatUserNotes(userNotes, maxChars: userNotesBudget) : "";
+            capacity -= fullUserNotesText.Length;
+        }
         // For large-context cloud models, do not impose an artificial 19K cap: allow the full half-window
         // so partial summaries follow the template specification freely.
         var maxPartChars = largeBudget ? Math.Max(MaxResultChars, (capacity - 2) / 2) : MaxResultChars;
@@ -96,8 +132,12 @@ internal static class NotesBatch
             }
         }
         if (buffer.Length > 0) FlushChunk();
+        if (chunks.Count == 0 && hasUserNotes)
+            chunks.Add(new Chunk(0, 0, ""));
 
         var times = lines.Select(l => l.T).ToList();
+        var userNoteTimes = hasUserNotes ? userNotes!.Select(n => n.T).ToList() : null;
+        var startTime = lines.FirstOrDefault()?.T ?? userNoteTimes?.FirstOrDefault(t => t.HasValue) ?? 0;
         ExceptionDispatchInfo? failure = null;
 
         async Task<string> Request(string prompt, bool root)
@@ -114,8 +154,8 @@ internal static class NotesBatch
                     ct.ThrowIfCancellationRequested();
                     if (string.IsNullOrWhiteSpace(raw)) throw new AiException(AiFailure.EmptyReply);
                     var compact = CompactJson(raw);
-                    var compactParsed = NotesPrompt.Parse(compact, times, lines[0].T, template);
-                    var parsed = compactParsed ?? NotesPrompt.Parse(raw, times, lines[0].T, template);
+                    var compactParsed = NotesPrompt.Parse(compact, times, startTime, template, userNoteTimes);
+                    var parsed = compactParsed ?? NotesPrompt.Parse(raw, times, startTime, template, userNoteTimes);
                     var candidate = compactParsed != null ? compact : raw;
                     if (parsed != null && NotesPrompt.Written(parsed, language))
                     {
@@ -138,7 +178,7 @@ internal static class NotesBatch
             // Never throw away a valid, detailed partial JSON just because it exceeded maxPartChars.
             if (!root && bestOversized != null)
             {
-                var condensed = await CondensePartialAsync(bestOversized, maxPartChars, budget, language, times, lines[0].T, template, chat, ct);
+                var condensed = await CondensePartialAsync(bestOversized, maxPartChars, budget, language, times, startTime, template, chat, ct, userNoteTimes);
                 if (condensed != null) return condensed;
             }
             throw new AiException(AiFailure.Parse);
@@ -162,8 +202,25 @@ internal static class NotesBatch
                 {
                     ct.ThrowIfCancellationRequested();
                     var item = inputs[i];
+                    string? notesForCall = null;
+                    if (hasUserNotes && userNotesBudget > 0)
+                    {
+                        if (merge || inputs.Count == 1 || lines.Count == 0)
+                        {
+                            // Full user notes guaranteed in single-pass and every merge/root pass so nothing is lost.
+                            notesForCall = fullUserNotesText;
+                        }
+                        else
+                        {
+                            var minT = i == 0 ? double.NegativeInfinity : times[Math.Max(0, item.StartLine - 1)] - 30;
+                            var maxT = i == inputs.Count - 1 ? double.PositiveInfinity : times[Math.Min(times.Count - 1, item.EndLine - 1)] + 30;
+                            var picked = SelectUserNotesForRange(userNotes, minT, maxT, includeUntimed: false);
+                            notesForCall = picked.Count > 0 ? NotesPrompt.FormatUserNotes(userNotes, picked, userNotesBudget) : "";
+                        }
+                    }
                     var prompt = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, true, names, template, start,
-                        merge ? Merge + item.Text : item.Text, numbers, ct);
+                        merge ? mergeText + item.Text : (lines.Count == 0 ? null : item.Text), numbers, ct,
+                        userNotesOverride: notesForCall);
                     var partNote = !merge && inputs.Count > 1
                         ? $"\nPart {i + 1} of {inputs.Count} (lines L{item.StartLine}-L{item.EndLine}) of a longer meeting. Capture all concrete facts, decisions, viewpoints, and open issues from this segment.\n"
                         : "";
@@ -199,7 +256,7 @@ internal static class NotesBatch
             level = await Run(groups, true, groups.Count == 1, mergeRound++);
         }
         ct.ThrowIfCancellationRequested();
-        return NotesPrompt.Parse(level[0], times, lines[0].T, template)!;
+        return NotesPrompt.Parse(level[0], times, startTime, template, userNoteTimes)!;
     }
 
     private static async Task<string?> CondensePartialAsync(
@@ -211,12 +268,13 @@ internal static class NotesBatch
         double startTime,
         NoteTemplate template,
         Func<string, Task<string>> chat,
-        CancellationToken ct)
+        CancellationToken ct,
+        IReadOnlyList<double?>? userNoteTimes = null)
     {
         var target = (int)(maxPartChars * 0.85);
         var condensePrompt =
             $"Tighten the wording of this partial meeting notes JSON so the entire minified JSON is under {target} characters (hard limit {maxPartChars}). " +
-            $"Keep all key facts, figures, topics, decisions, todos, owners, deadlines, template sections, and original L evidence ids. " +
+            $"Keep all key facts, figures, topics, decisions, todos, owners, deadlines, template sections, and original L/N evidence ids. " +
             $"Do not invent anything. Write in {language}. Output compact JSON only, no markdown or indentation.\n\n" +
             oversizedJson;
 
@@ -230,7 +288,7 @@ internal static class NotesBatch
                 if (!string.IsNullOrWhiteSpace(raw))
                 {
                     var compact = CompactJson(raw);
-                    var parsed = NotesPrompt.Parse(compact, times, startTime, template);
+                    var parsed = NotesPrompt.Parse(compact, times, startTime, template, userNoteTimes);
                     if (parsed != null && NotesPrompt.Written(parsed, language) && compact.Length <= maxPartChars)
                     {
                         Log.Debug($"notes: condensed oversized partial {oversizedJson.Length} → {compact.Length} chars");
@@ -245,7 +303,7 @@ internal static class NotesBatch
         }
 
         var trimmed = TrimPartialJsonToFit(oversizedJson, maxPartChars);
-        if (trimmed != null && trimmed.Length <= maxPartChars && NotesPrompt.Parse(trimmed, times, startTime, template) != null)
+        if (trimmed != null && trimmed.Length <= maxPartChars && NotesPrompt.Parse(trimmed, times, startTime, template, userNoteTimes) != null)
         {
             Log.Debug($"notes: trimmed oversized partial locally {oversizedJson.Length} → {trimmed.Length} chars");
             return trimmed;

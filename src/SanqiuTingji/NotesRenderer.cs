@@ -28,6 +28,11 @@ public static class NotesRenderer
         public Brush Soft = cards ? Theme.PrimarySoft : FrozenA(0x28, 0x00, 0x7A, 0xFF);
         public Brush Accent = cards ? Theme.Primary : Frozen(0x52, 0xA8, 0xFF);
         public Brush ChipBack = cards ? FrozenA(0x12, 0x16, 0x28, 0x4C) : FrozenA(0x1C, 0xFF, 0xFF, 0xFF);
+        public Brush MemoFg = cards ? Frozen(0x9A, 0x4D, 0x00) : Theme.Warn;
+        public Brush MemoBg = cards ? Frozen(0xFF, 0xF5, 0xE2) : Frozen(0x3A, 0x2F, 0x22);
+        public Brush MemoBorder = cards ? FrozenA(0x4C, 0xC9, 0x6A, 0x0A) : FrozenA(0x55, 0xFF, 0x95, 0x00);
+        public Action<int>? OnUserNoteClick;
+        public Action<double>? OnTimeClick;
     }
 
     /// `start`: when the meeting began (UTC or local), for real clock times.
@@ -36,14 +41,19 @@ public static class NotesRenderer
     public static UIElement Build(MeetingNotes n, DateTime start, double fontSize = 14, bool cards = false,
         IReadOnlyDictionary<int, string>? names = null, bool localizeHeadings = true,
         Func<NoteTerm, UIElement?>? termExtra = null, Func<NoteTerm, UIElement>? termCard = null,
-        Action<string, FrameworkElement>? onSectionBuilt = null)
+        Action<string, FrameworkElement>? onSectionBuilt = null,
+        Action<int>? onUserNoteClick = null, Action<double>? onTimeClick = null)
     {
         TermExtra = termExtra;
         TermCard = termCard;
         try
         {
             if (names is { Count: > 0 }) n = SpeakerLabels.WithNames(n, names);
-            var k = new Look(cards, fontSize, start.ToLocalTime(), names);
+            var k = new Look(cards, fontSize, start.ToLocalTime(), names)
+            {
+                OnUserNoteClick = onUserNoteClick,
+                OnTimeClick = onTimeClick,
+            };
             var root = new StackPanel();
             if (n.IsEmpty) return root;
 
@@ -74,7 +84,7 @@ public static class NotesRenderer
                             "warn" => Warn(k),
                             _ => Dot(k),
                         };
-                        panel.Children.Add(Item(k, mark, it.Text, it.Owner, it.T, top: i == 0 ? 0 : 7, due: it.Due));
+                        panel.Children.Add(Item(k, mark, it.Text, it.Owner, it.T, top: i == 0 ? 0 : 7, due: it.Due, noteRefs: it.UserNoteRefs));
                     }
                 }));
             }
@@ -112,10 +122,24 @@ public static class NotesRenderer
         if (n.Todos.Count > 0) counts.Add(L.F("{0} 项待办", n.Todos.Count));
         var dated = n.Todos.Count(t => t.Due != null);
         if (dated > 0) counts.Add(L.F("{0} 项有截止日期", dated));
-        if (counts.Count > 0)
+        var hasUserNotes = n.UsedUserNotes is > 0;
+        if (counts.Count > 0 || hasUserNotes)
         {
             var row = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
             foreach (var c in counts) row.Children.Add(Chip(k, c, k.Accent, k.Cards ? Theme.Surface : k.ChipBack));
+            if (hasUserNotes)
+            {
+                var memoChip = Chip(k, $"已融合 {n.UsedUserNotes} 条手记", k.MemoFg, k.MemoBg);
+                memoChip.BorderBrush = k.MemoBorder;
+                memoChip.BorderThickness = new Thickness(1);
+                if (k.OnUserNoteClick != null)
+                {
+                    memoChip.Cursor = System.Windows.Input.Cursors.Hand;
+                    memoChip.ToolTip = "点击查看本场「我的手记」";
+                    memoChip.MouseLeftButtonUp += (_, e) => { e.Handled = true; k.OnUserNoteClick(0); };
+                }
+                row.Children.Add(memoChip);
+            }
             inner.Children.Add(row);
         }
         root.Children.Add(new Border
@@ -170,7 +194,7 @@ public static class NotesRenderer
             });
             if (t.Summary.Length > 0) body.Children.Add(Para(k, t.Summary, k.Size - 1, k.Muted, top: 3));
             for (var p = 0; p < t.Points.Count; p++)
-                body.Children.Add(Item(k, Dot(k), t.Points[p], null, t.PointTime(p), top: p == 0 ? 8 : 4));
+                body.Children.Add(Item(k, Dot(k), t.Points[p], null, t.PointTime(p), top: p == 0 ? 8 : 4, noteRefs: t.PointNoteRefs(p)));
             if (t.Fishbone is { } f) body.Children.Add(Causes(k, f));
             Grid.SetColumn(body, 1);
             row.Children.Add(body);
@@ -229,8 +253,8 @@ public static class NotesRenderer
         }
     }
 
-    /// One line of a list: a mark, the text, owner and deadline chips, and when it was said on the right.
-    private static UIElement Item(Look k, UIElement mark, string text, string? owner, double? t, double top = 6, string? due = null)
+    /// One line of a list: a mark, the text, owner and deadline chips, and when/where it came from on the right.
+    private static UIElement Item(Look k, UIElement mark, string text, string? owner, double? t, double top = 6, string? due = null, IReadOnlyList<int>? noteRefs = null)
     {
         var g = new Grid { Margin = new Thickness(0, top, 0, 0) };
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });
@@ -258,13 +282,40 @@ public static class NotesRenderer
         }
         Grid.SetColumn(line, 1);
         g.Children.Add(line);
-        if (t is { } time)
+        if (noteRefs is { Count: > 0 })
+        {
+            var refsLabel = string.Join("/", noteRefs.Take(2).Select(n => $"N{n}")) + (noteRefs.Count > 2 ? "…" : "");
+            var label = t is { } sec ? $"手记 {refsLabel} · {k.At(sec)}" : $"手记 {refsLabel}";
+            var cite = Chip(k, label, k.MemoFg, k.MemoBg, small: true);
+            cite.BorderBrush = k.MemoBorder;
+            cite.BorderThickness = new Thickness(1);
+            cite.Margin = new Thickness(10, Math.Max(0, (k.Size * 1.6 - 18) / 2), 0, 0);
+            cite.VerticalAlignment = VerticalAlignment.Top;
+            cite.ToolTip = k.OnUserNoteClick != null ? "参考了你的手记，点击跳转到对应手记" : "参考了你的手记";
+            if (k.OnUserNoteClick != null)
+            {
+                var firstRef = noteRefs[0];
+                cite.Cursor = System.Windows.Input.Cursors.Hand;
+                cite.MouseLeftButtonUp += (_, e) => { e.Handled = true; k.OnUserNoteClick(firstRef); };
+            }
+            Grid.SetColumn(cite, 2);
+            g.Children.Add(cite);
+        }
+        else if (t is { } time)
         {
             var when = UiText.Bind(new TextBlock
             {
-                Text = k.At(time), FontSize = 11, Foreground = k.Faint, ToolTip = L.T("会上提到的时间"),
+                Text = k.At(time), FontSize = 11, Foreground = k.Faint,
+                ToolTip = k.OnTimeClick != null ? L.T("点击跳转到此处播放原声") : L.T("会上提到的时间"),
                 Margin = new Thickness(12, (k.Size * 1.6 - 14) / 2, 0, 0), VerticalAlignment = VerticalAlignment.Top,
-            }, ("ToolTip", () => L.T("会上提到的时间")));
+                Cursor = k.OnTimeClick != null ? System.Windows.Input.Cursors.Hand : System.Windows.Input.Cursors.Arrow,
+                Tag = k.OnTimeClick != null ? SelectableText.KeepVisualTag : null,
+            }, ("ToolTip", () => k.OnTimeClick != null ? L.T("点击跳转到此处播放原声") : L.T("会上提到的时间")));
+            if (k.OnTimeClick != null)
+            {
+                var targetTime = time;
+                when.MouseLeftButtonUp += (_, e) => { e.Handled = true; k.OnTimeClick(targetTime); };
+            }
             Grid.SetColumn(when, 2);
             g.Children.Add(when);
         }

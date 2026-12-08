@@ -15,6 +15,8 @@ public sealed class LineVM : INotifyPropertyChanged
     public string Id { get; }
     public string Time { get; }
     public bool IsMe { get; }
+    public bool IsUserNote { get; }
+    public int UserNoteNumber { get; private set; }
     private string src = "";
     private string? dst;
     private string who = L.T("发言人");
@@ -32,7 +34,7 @@ public sealed class LineVM : INotifyPropertyChanged
             OnPropertyChanged(nameof(Renamable));
         }
     }
-    public bool Renamable => !IsMe && Voice != null && number != null;
+    public bool Renamable => !IsUserNote && !IsMe && Voice != null && number != null;
     public bool HasName { get; private set; }
 
     public string Src { get => src; set => Set(ref src, value); }
@@ -93,6 +95,37 @@ public sealed class LineVM : INotifyPropertyChanged
         fixes = l.Fixes?.ToList();
     }
 
+    private static readonly Brush MemoInkBrush = FrozenBrush(0x9A, 0x4D, 0x00);
+
+    private static Brush FrozenBrush(byte r, byte g, byte b)
+    {
+        var br = new SolidColorBrush(Color.FromRgb(r, g, b));
+        br.Freeze();
+        return br;
+    }
+
+    /// A manual user note rendered inline inside the live panel stream.
+    public LineVM(UserNote note, int noteNumber, DateTime start, double sortSeconds)
+    {
+        Id = "note:" + note.Id;
+        IsUserNote = true;
+        UserNoteNumber = noteNumber;
+        Seconds = sortSeconds;
+        Time = note.T is { } sec ? NotesPrompt.ClockAt(start.ToLocalTime(), sec) : L.T("补充");
+        src = note.Text;
+        who = $"我的速记 · N{noteNumber}";
+        whoBrush = MemoInkBrush;
+    }
+
+    public void UpdateUserNote(UserNote note, int noteNumber)
+    {
+        UserNoteNumber = noteNumber;
+        Src = note.Text;
+        Who = $"我的速记 · N{noteNumber}";
+        WhoBrush = MemoInkBrush;
+        Dst = null;
+    }
+
     public void Update(TranscriptLine l, string label, int? number, bool showDst = true, bool hasName = false, string? shownDst = null, int? colorNumber = null)
     {
         Src = l.Src;
@@ -141,6 +174,66 @@ public sealed class LineVM : INotifyPropertyChanged
             var colorNum = number is { } num && colors.TryGetValue(num, out var cn) ? cn : number;
             vm.Update(l, SpeakerLabels.Who(l, numbers, names), number, showDst, number is { } speaker && names.ContainsKey(speaker), shown?.Invoke(l.Id), colorNum);
         }
+    }
+
+    /// Live panel stream sync: interleaves recognized lines and user quick-jots in chronological order.
+    public static void SyncLiveStream(ObservableCollection<LineVM> list, Session s, bool showDst = true, Func<string, string?>? shown = null)
+    {
+        var numbers = SpeakerLabels.Numbers(s.Lines);
+        var names = SpeakerLabels.Names(s);
+        var colors = SpeakerLabels.ColorNumbers(s);
+        var known = list.ToDictionary(v => v.Id);
+        var lastLineT = s.Lines.Count > 0 ? s.Lines[^1].T : 0;
+
+        var entries = new List<(double SortT, int KindOrder, int Seq, LineVM Vm)>(s.Lines.Count + (s.UserNotes?.Count ?? 0));
+        for (var i = 0; i < s.Lines.Count; i++)
+        {
+            var l = s.Lines[i];
+            if (!known.TryGetValue(l.Id, out var vm))
+                vm = new LineVM(l, s.StartedAt);
+            var number = numbers.TryGetValue(l.Id, out var n) ? n : (int?)null;
+            var colorNum = number is { } num && colors.TryGetValue(num, out var cn) ? cn : number;
+            vm.Update(l, SpeakerLabels.Who(l, numbers, names), number, showDst, number is { } speaker && names.ContainsKey(speaker), shown?.Invoke(l.Id), colorNum);
+            entries.Add((l.T, 0, i, vm));
+        }
+
+        if (s.UserNotes is { Count: > 0 } notes)
+        {
+            for (var i = 0; i < notes.Count; i++)
+            {
+                var un = notes[i];
+                var key = "note:" + un.Id;
+                var sortT = un.T ?? (lastLineT + 0.001 + i * 0.0001);
+                if (!known.TryGetValue(key, out var vm))
+                    vm = new LineVM(un, i + 1, s.StartedAt, sortT);
+                else
+                    vm.UpdateUserNote(un, i + 1);
+                entries.Add((sortT, 1, i, vm));
+            }
+        }
+
+        entries.Sort((a, b) =>
+        {
+            var cmp = a.SortT.CompareTo(b.SortT);
+            if (cmp != 0) return cmp;
+            cmp = a.KindOrder.CompareTo(b.KindOrder);
+            return cmp != 0 ? cmp : a.Seq.CompareTo(b.Seq);
+        });
+
+        var desired = entries.Select(e => e.Vm).ToList();
+        var sameOrder = list.Count == desired.Count && !desired.Where((vm, idx) => !ReferenceEquals(list[idx], vm)).Any();
+        if (sameOrder) return;
+
+        // Fast append when only new items arrived at the tail (most common live-meeting path).
+        var isPureAppend = list.Count < desired.Count && !list.Where((vm, idx) => !ReferenceEquals(desired[idx], vm)).Any();
+        if (isPureAppend)
+        {
+            for (var i = list.Count; i < desired.Count; i++) list.Add(desired[i]);
+            return;
+        }
+
+        list.Clear();
+        foreach (var vm in desired) list.Add(vm);
     }
 }
 

@@ -94,7 +94,8 @@ public partial class MainWindow
         var count = state.Versions.Count;
         var toolbarWidth = HeaderToolbar.ActualWidth;
         var narrow = toolbarWidth > 0 && toolbarWidth < 760;
-        var transcriptHash = SessionStore.ComputeTranscriptHash(session.Lines);
+        var transcriptHash = SessionStore.ComputeSourceHash(session.Lines, session.UserNotes);
+        var hasUserNotes = session.UserNotes is { Count: > 0 };
         var newVerId = newVersionBannerBySession.GetValueOrDefault(session.Id);
         if (newVerId != null && (state.Find(newVerId) == null || newVerId == active?.Id))
         {
@@ -129,7 +130,7 @@ public partial class MainWindow
             VersionBar.Visibility = Visibility.Collapsed;
             SingleVersionStrip.Visibility = Visibility.Visible;
             var stale = viewing.IsTranscriptStale(transcriptHash);
-            var sig = $"1|{viewing.Id}|{viewing.Label}|{viewing.TemplateName}|{viewing.EngineLabel}|{viewing.CreatedAt.Ticks}|{viewing.DurationMs}|{stale}";
+            var sig = $"1|{viewing.Id}|{viewing.Label}|{viewing.TemplateName}|{viewing.EngineLabel}|{viewing.CreatedAt.Ticks}|{viewing.DurationMs}|{viewing.UserNoteCount}|{stale}|{hasUserNotes}";
             if (sig != versionBarSignature)
             {
                 versionBarSignature = sig;
@@ -152,6 +153,7 @@ public partial class MainWindow
                     string.IsNullOrWhiteSpace(viewing.EngineLabel) ? viewing.ShortEngineLabel() : viewing.EngineLabel,
                     viewing.CreatedAt.ToLocalTime().ToString("MM-dd HH:mm", CultureInfo.InvariantCulture),
                 };
+                if (viewing.UserNoteCount is > 0) metaParts.Add($"融合 {viewing.UserNoteCount} 条手记");
                 var dur = viewing.FormatDuration();
                 if (dur.Length > 0) metaParts.Add(viewing.SourceKind == NoteVersionSource.Workshop ? dur : $"耗时 {dur}");
                 SingleVersionLeft.Children.Add(new TextBlock
@@ -164,7 +166,7 @@ public partial class MainWindow
                 });
                 if (stale)
                 {
-                    var badge = NotesCompareWindow.BuildStaleBadge();
+                    var badge = NotesCompareWindow.BuildStaleBadge(hasUserNotes);
                     badge.Margin = new Thickness(8, 0, 0, 0);
                     badge.VerticalAlignment = VerticalAlignment.Center;
                     SingleVersionLeft.Children.Add(badge);
@@ -236,7 +238,7 @@ public partial class MainWindow
             }
             else if (showPreviewBanner)
             {
-                var banner = BuildPreviewNoticeBanner(session.Id, viewing, active, staleViewing);
+                var banner = BuildPreviewNoticeBanner(session.Id, viewing, active, staleViewing, hasUserNotes);
                 VersionActionBannerHost.Content = banner;
                 VersionActionBannerHost.Visibility = Visibility.Visible;
                 Motion.FadeIn(banner, ms: 150);
@@ -670,7 +672,7 @@ public partial class MainWindow
         };
     }
 
-    private Border BuildPreviewNoticeBanner(string sessionId, NoteVersion viewing, NoteVersion active, bool stale)
+    private Border BuildPreviewNoticeBanner(string sessionId, NoteVersion viewing, NoteVersion active, bool stale, bool hasUserNotes)
     {
         var dock = new DockPanel { LastChildFill = true };
         var backBtn = new Button
@@ -689,9 +691,10 @@ public partial class MainWindow
         var engine = string.IsNullOrWhiteSpace(viewing.EngineLabel) ? viewing.ShortEngineLabel() : viewing.EngineLabel;
         var dur = viewing.FormatDuration();
         var durPart = dur.Length > 0 ? $" · {dur}" : "";
+        var memoPart = viewing.UserNoteCount is > 0 ? $" · 融合 {viewing.UserNoteCount} 条手记" : "";
         left.Children.Add(new TextBlock
         {
-            Text = $"正在预览 {viewing.DisplayTitle(shortName: true)}（{engine} · {viewing.CreatedAt.ToLocalTime():MM-dd HH:mm}{durPart}）— 左侧列表标题与搜索仍以当前采用版 v{active.Seq} 为准",
+            Text = $"正在预览 {viewing.DisplayTitle(shortName: true)}（{engine} · {viewing.CreatedAt.ToLocalTime():MM-dd HH:mm}{durPart}{memoPart}）— 左侧列表标题与搜索仍以当前采用版 v{active.Seq} 为准",
             FontSize = 11.8,
             Foreground = Theme.Grey,
             TextWrapping = TextWrapping.Wrap,
@@ -699,7 +702,7 @@ public partial class MainWindow
         });
         if (stale)
         {
-            var badge = NotesCompareWindow.BuildStaleBadge();
+            var badge = NotesCompareWindow.BuildStaleBadge(hasUserNotes);
             badge.Margin = new Thickness(7, 0, 0, 0);
             badge.VerticalAlignment = VerticalAlignment.Center;
             left.Children.Add(badge);

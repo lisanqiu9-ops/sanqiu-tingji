@@ -473,7 +473,7 @@ public sealed class NotesCompareWindow : Window
         var right = versionState.Find(rightVersionId) ?? versionState.Versions[^1];
         var activeId = versionState.ActiveVersionId;
         var busy = model.NotesRunFor(SessionId) != null || model.Notes.GeneratingId == SessionId;
-        var transcriptHash = SessionStore.ComputeTranscriptHash(snap.Lines);
+        var transcriptHash = SessionStore.ComputeSourceHash(snap.Lines, snap.UserNotes);
 
         // Pickers
         fillingPickers = true;
@@ -901,17 +901,19 @@ public sealed class NotesCompareWindow : Window
         },
     };
 
-    internal static Border BuildStaleBadge() => new()
+    internal static Border BuildStaleBadge(bool hasUserNotes = false) => new()
     {
         Background = new SolidColorBrush(Color.FromArgb(0x20, 0xFF, 0x95, 0x00)),
         BorderBrush = new SolidColorBrush(Color.FromArgb(0x4C, 0xFF, 0x95, 0x00)),
         BorderThickness = new Thickness(1),
         CornerRadius = new CornerRadius(999),
         Padding = new Thickness(7, 1, 7, 1),
-        ToolTip = "生成此版本后，会议逐字稿有新增纠错或修改（仅提示，不强制重新生成）",
+        ToolTip = hasUserNotes
+            ? "生成此版本后，会议逐字稿或「我的手记」有新增或修改（仅提示，不强制重新生成）"
+            : "生成此版本后，会议逐字稿有新增纠错或修改（仅提示，不强制重新生成）",
         Child = new TextBlock
         {
-            Text = "逐字稿有更新",
+            Text = hasUserNotes ? "原文/手记有更新" : "逐字稿有更新",
             FontSize = 10.5,
             FontWeight = FontWeights.SemiBold,
             Foreground = new SolidColorBrush(Color.FromRgb(0xA8, 0x5B, 0x00)),
@@ -925,7 +927,8 @@ public sealed class NotesCompareWindow : Window
         var engine = string.IsNullOrWhiteSpace(v.EngineLabel) ? v.ShortEngineLabel() : v.EngineLabel;
         var concl = CountPart(v.Notes, "conclusions", v.Notes.Conclusions.Count);
         var todo = CountPart(v.Notes, "todos", v.Notes.Todos.Count);
-        return $"{v.DisplayTitle(shortName: false)}\n来源：{engine}\n时间：{v.CreatedAt.ToLocalTime():yyyy-MM-dd HH:mm}{durText}\n统计：{v.Notes.Topics.Count} 议题 · {concl} 结论 · {todo} 待办 · 约 {v.ApproxWordCount():N0} 字"
+        var memoPart = v.UserNoteCount is > 0 ? $" · 融合 {v.UserNoteCount} 条手记" : "";
+        return $"{v.DisplayTitle(shortName: false)}\n来源：{engine}\n时间：{v.CreatedAt.ToLocalTime():yyyy-MM-dd HH:mm}{durText}\n统计：{v.Notes.Topics.Count} 议题 · {concl} 结论 · {todo} 待办 · 约 {v.ApproxWordCount():N0} 字{memoPart}"
                + (isActive ? "\n状态：当前采用版" : "");
     }
 

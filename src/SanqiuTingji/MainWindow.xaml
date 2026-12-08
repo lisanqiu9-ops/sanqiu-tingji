@@ -130,7 +130,7 @@
                         <TextBox x:Name="SearchBox" Style="{StaticResource Field}" Padding="30,7,28,7" TextChanged="Search_Changed" KeyDown="Search_KeyDown"/>
                         <TextBlock Text="&#xE721;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Foreground="{StaticResource Faint}" FontSize="12.5"
                                    Margin="11,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
-                        <TextBlock x:Name="SearchHint" Text="{local:Loc Key='搜索标题或内容'}" Foreground="#98A2B5" FontSize="12.5" Margin="31,0,26,0"
+                        <TextBlock x:Name="SearchHint" Text="搜索标题、逐字稿或手记" Foreground="#98A2B5" FontSize="12.5" Margin="31,0,26,0"
                                    VerticalAlignment="Center" IsHitTestVisible="False"/>
                         <Button x:Name="ClearSearchBtn" Content="&#xE711;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="9.5"
                                 Style="{StaticResource GhostBtn}" Foreground="{StaticResource Faint}" Padding="5" Width="22" Height="22"
@@ -352,10 +352,16 @@
                                     <TextBlock Text="{Binding Title}" FontSize="12.5" FontWeight="Medium" Foreground="{StaticResource Ink}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Title}"/>
                                 </DockPanel>
                                 <DockPanel Margin="0,3,0,0">
-                                    <Border DockPanel.Dock="Right" Background="#16007AFF" CornerRadius="5" Padding="5,1" Margin="6,0,0,0" VerticalAlignment="Center">
-                                        <Border.Style><Style TargetType="Border"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding HasAudio}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></Border.Style>
-                                        <TextBlock Text="有录音" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Primary}"/>
-                                    </Border>
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="6,0,0,0">
+                                        <Border Background="#FEF1D8" CornerRadius="5" Padding="5,1" Margin="0,0,4,0" VerticalAlignment="Center">
+                                            <Border.Style><Style TargetType="Border"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding HasUserNotes}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></Border.Style>
+                                            <TextBlock Text="{Binding UserNoteBadge}" FontSize="9.5" FontWeight="SemiBold" Foreground="#9A4D00"/>
+                                        </Border>
+                                        <Border Background="#16007AFF" CornerRadius="5" Padding="5,1" VerticalAlignment="Center">
+                                            <Border.Style><Style TargetType="Border"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding HasAudio}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></Border.Style>
+                                            <TextBlock Text="有录音" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Primary}"/>
+                                        </Border>
+                                    </StackPanel>
                                     <TextBlock Text="{Binding Meta}" FontSize="11" Foreground="{StaticResource Faint}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                                 </DockPanel>
                             </StackPanel>
@@ -467,6 +473,15 @@
                                         <StackPanel Orientation="Horizontal">
                                             <RadioButton x:Name="TabNotes" Content="{local:Loc Key='纪要'}" GroupName="d" Style="{StaticResource LiquidSegItem}" MinWidth="64" IsChecked="True" Checked="Tab_Checked"/>
                                             <RadioButton x:Name="TabLines" Content="{local:Loc Key='逐字稿'}" GroupName="d" Style="{StaticResource LiquidSegItem}" MinWidth="72" Checked="Tab_Checked"/>
+                                            <RadioButton x:Name="TabMemos" GroupName="d" Style="{StaticResource LiquidSegItem}" MinWidth="88" Checked="Tab_Checked">
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <TextBlock Text="我的手记" VerticalAlignment="Center"/>
+                                                    <Border x:Name="TabMemoBadge" Visibility="Collapsed" Background="#FEF1D8" CornerRadius="9"
+                                                            Padding="5,0.5" Margin="5,0,0,0" VerticalAlignment="Center">
+                                                        <TextBlock x:Name="TabMemoCountText" Text="0" FontSize="10.5" FontWeight="SemiBold" Foreground="#9A4D00"/>
+                                                    </Border>
+                                                </StackPanel>
+                                            </RadioButton>
                                             <RadioButton x:Name="TabAudio" GroupName="d" Style="{StaticResource LiquidSegItem}" MinWidth="86" Checked="Tab_Checked">
                                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                     <TextBlock Text="原声回放" VerticalAlignment="Center"/>
@@ -664,6 +679,158 @@
                                         </ItemsControl.ItemTemplate>
                                     </ItemsControl>
                                 </Border>
+
+                                <!-- User Notes ("我的手记") Pane -->
+                                <ScrollViewer x:Name="MemosScroll" VerticalScrollBarVisibility="Auto" Visibility="Collapsed" FocusVisualStyle="{x:Null}">
+                                    <StackPanel x:Name="MemosPane" Margin="0,0,6,8">
+                                        <!-- Quick Compose / Paste Card -->
+                                        <Border Background="#F2FFFFFF" BorderBrush="{StaticResource GlassRim}" BorderThickness="1"
+                                                CornerRadius="16" Padding="18,14,18,12" Margin="0,0,0,12">
+                                            <Border.Effect>
+                                                <DropShadowEffect BlurRadius="16" ShadowDepth="3" Direction="270" Opacity="0.05" Color="#0E1D3B"/>
+                                            </Border.Effect>
+                                            <StackPanel>
+                                                <Grid MinHeight="48">
+                                                    <TextBlock x:Name="MemoInputPlaceholder"
+                                                               Text="记下刚听到的关键点，或粘贴 PPT 指标、群里拍板的结论…（Enter 存入，Shift+Enter 换行）"
+                                                               Foreground="{StaticResource Faint}" FontSize="13.5" TextWrapping="Wrap"
+                                                               Margin="2,4,2,0" IsHitTestVisible="False"/>
+                                                    <TextBox x:Name="MemoInputBox" Background="Transparent" BorderThickness="0" Padding="2,4"
+                                                             FontSize="13.5" Foreground="{StaticResource Ink}" CaretBrush="{StaticResource Primary}"
+                                                             TextWrapping="Wrap" MaxHeight="140" VerticalScrollBarVisibility="Auto"
+                                                             AcceptsReturn="False"
+                                                             TextChanged="MemoInputBox_TextChanged"
+                                                             PreviewKeyDown="MemoInputBox_PreviewKeyDown"/>
+                                                </Grid>
+                                                <Border Height="1" Background="#1216284C" Margin="0,10,0,10"/>
+                                                <DockPanel>
+                                                    <Button x:Name="MemoAddBtn" DockPanel.Dock="Right" Content="＋ 存入手记"
+                                                            Style="{StaticResource Btn}" Padding="13,5" FontSize="12.5"
+                                                            Foreground="#9A4D00" Background="#FFF8EB" BorderBrush="#48C96A0A"
+                                                            IsEnabled="False" Click="AddMemo_Click"/>
+                                                    <TextBlock Text="生成纪要时，AI 优先以你的手记纠偏并兜底；带「？」的内容只归入待确认"
+                                                               Foreground="{StaticResource Faint}" FontSize="12" VerticalAlignment="Center"
+                                                               TextWrapping="Wrap" Margin="0,0,12,0"/>
+                                                </DockPanel>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <!-- Gentle Sync Banner when memos updated after active minutes -->
+                                        <Border x:Name="MemoSyncBanner" Visibility="Collapsed" Background="#FFF9EE"
+                                                BorderBrush="#48C96A0A" BorderThickness="1" CornerRadius="12"
+                                                Padding="14,9" Margin="0,0,0,12">
+                                            <DockPanel>
+                                                <TextBlock DockPanel.Dock="Right" Text="云端 / CLI / 手工工坊通用" FontSize="11.5"
+                                                           FontWeight="SemiBold" Foreground="{StaticResource Primary}" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                                                <TextBlock Text="手记或逐字稿有更新 · 点右上角「生成新版本」将保留旧版并生成融合手记的新纪要"
+                                                           FontSize="12" Foreground="#9A4D00" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                            </DockPanel>
+                                        </Border>
+
+                                        <!-- Grouped Memos List Card -->
+                                        <Border x:Name="MemosListCard" Visibility="Collapsed" Background="#EAFFFFFF"
+                                                BorderBrush="{StaticResource GlassRim}" BorderThickness="1" CornerRadius="16" Padding="0">
+                                            <Border.Effect>
+                                                <DropShadowEffect BlurRadius="16" ShadowDepth="3" Direction="270" Opacity="0.05" Color="#0E1D3B"/>
+                                            </Border.Effect>
+                                            <StackPanel>
+                                                <DockPanel Margin="20,13,20,12">
+                                                    <TextBlock x:Name="MemosCountSummary" DockPanel.Dock="Right" Foreground="{StaticResource Faint}"
+                                                               FontSize="12" VerticalAlignment="Center"/>
+                                                    <TextBlock Text="本场手记" FontSize="13" FontWeight="SemiBold" Foreground="#9A4D00" VerticalAlignment="Center"/>
+                                                </DockPanel>
+                                                <Border Height="1" Background="#1216284C"/>
+                                                <ItemsControl x:Name="MemosList">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <Border x:Name="MemoRowCard" Background="Transparent" BorderBrush="#1016284C"
+                                                                    BorderThickness="0,0,0,1" Padding="20,14,16,14">
+                                                                <Grid>
+                                                                    <Grid.ColumnDefinitions>
+                                                                        <ColumnDefinition Width="96"/>
+                                                                        <ColumnDefinition Width="*"/>
+                                                                        <ColumnDefinition Width="Auto"/>
+                                                                    </Grid.ColumnDefinitions>
+
+                                                                    <StackPanel HorizontalAlignment="Left" Margin="0,1,0,0">
+                                                                        <Border Background="#FEF1D8" CornerRadius="5" Padding="6,1.5" HorizontalAlignment="Left">
+                                                                            <TextBlock Text="{Binding Code}" FontSize="11" FontWeight="SemiBold"
+                                                                                       FontFamily="Consolas, Microsoft YaHei UI" Foreground="#9A4D00"/>
+                                                                        </Border>
+                                                                        <Button Visibility="{Binding TimeVisibility}" Click="MemoTime_Click"
+                                                                                Style="{StaticResource GhostBtn}" Background="#14007AFF"
+                                                                                Padding="6,2" Margin="0,5,0,0" HorizontalAlignment="Left"
+                                                                                ToolTip="点击跳转到此处播放原声">
+                                                                            <StackPanel Orientation="Horizontal">
+                                                                                <TextBlock Text="▶" FontSize="9" Foreground="{StaticResource Primary}" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                                                <TextBlock Text="{Binding TimeLabel}" FontSize="11.5" FontWeight="SemiBold"
+                                                                                           Foreground="{StaticResource Primary}" VerticalAlignment="Center"/>
+                                                                            </StackPanel>
+                                                                        </Button>
+                                                                        <Border Visibility="{Binding UntimedVisibility}" Background="#1016284C"
+                                                                                CornerRadius="6" Padding="6,2" Margin="0,5,0,0" HorizontalAlignment="Left">
+                                                                            <TextBlock Text="{Binding TimeLabel}" FontSize="11" Foreground="{StaticResource Muted}"/>
+                                                                        </Border>
+                                                                    </StackPanel>
+
+                                                                    <!-- Read view -->
+                                                                    <StackPanel Grid.Column="1" Visibility="{Binding ViewVisibility}" Margin="4,0,8,0">
+                                                                        <TextBlock Text="{Binding Text}" FontSize="14" Foreground="{StaticResource Ink}"
+                                                                                   TextWrapping="Wrap" LineHeight="23"/>
+                                                                        <Border Visibility="{Binding QuestionVisibility}" Background="#FEF1D8"
+                                                                                CornerRadius="9" Padding="7,1.5" Margin="0,6,0,0" HorizontalAlignment="Left">
+                                                                            <TextBlock Text="带问号 · 生成纪要时仅归入待确认，不误写为已定结论"
+                                                                                       FontSize="11" FontWeight="SemiBold" Foreground="#9A4D00"/>
+                                                                        </Border>
+                                                                    </StackPanel>
+
+                                                                    <!-- In-place edit view -->
+                                                                    <StackPanel Grid.Column="1" Visibility="{Binding EditVisibility}" Margin="4,0,8,0">
+                                                                        <TextBox Text="{Binding EditText, UpdateSourceTrigger=PropertyChanged}"
+                                                                                 Style="{StaticResource Field}" FontSize="13.5" Padding="10,7"
+                                                                                 TextWrapping="Wrap" AcceptsReturn="True" MinHeight="62" MaxHeight="160"
+                                                                                 VerticalScrollBarVisibility="Auto"
+                                                                                 PreviewKeyDown="MemoEditBox_PreviewKeyDown"/>
+                                                                        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                                                            <Button Content="保存" Style="{StaticResource PrimaryBtn}" Padding="13,4" FontSize="12" Click="MemoSaveEdit_Click"/>
+                                                                            <Button Content="取消" Style="{StaticResource GhostBtn}" Padding="10,4" FontSize="12" Margin="6,0,0,0" Click="MemoCancelEdit_Click"/>
+                                                                            <TextBlock Text="Ctrl+Enter 保存 · Esc 取消" FontSize="11" Foreground="{StaticResource Faint}" VerticalAlignment="Center" Margin="10,0,0,0"/>
+                                                                        </StackPanel>
+                                                                    </StackPanel>
+
+                                                                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Top" Visibility="{Binding ViewVisibility}">
+                                                                        <Button Content="✎" Style="{StaticResource GhostBtn}" FontSize="12" Foreground="{StaticResource Faint}"
+                                                                                Padding="6,2" ToolTip="编辑这条手记" Click="MemoEdit_Click"/>
+                                                                        <Button Content="✕" Style="{StaticResource GhostBtn}" FontSize="11.5" Foreground="{StaticResource Faint}"
+                                                                                Padding="6,2" Margin="2,0,0,0" ToolTip="删除这条手记" Click="MemoDelete_Click"/>
+                                                                    </StackPanel>
+                                                                </Grid>
+                                                            </Border>
+                                                            <DataTemplate.Triggers>
+                                                                <DataTrigger Binding="{Binding IsHighlighted}" Value="True">
+                                                                    <Setter TargetName="MemoRowCard" Property="Background" Value="#FFF6E5"/>
+                                                                </DataTrigger>
+                                                            </DataTemplate.Triggers>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <!-- Empty State -->
+                                        <Border x:Name="MemosEmptyPanel" Style="{StaticResource PanelFlat}" Padding="32" Margin="0">
+                                            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="440">
+                                                <Border Width="52" Height="52" CornerRadius="16" Background="#FFF5E2" HorizontalAlignment="Center" Margin="0,0,0,14">
+                                                    <TextBlock Text="&#xE70F;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="22" Foreground="#C96A0A"
+                                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                </Border>
+                                                <TextBlock Text="还没有本场手记" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource Ink}" HorizontalAlignment="Center"/>
+                                                <TextBlock Style="{StaticResource Helper}" TextAlignment="Center" Margin="0,8,0,0"
+                                                           Text="开会时可在右下角隐身浮窗底部随时敲下关键指标或拍板结论；会后也可以在这里补充 PPT 或群消息，再点「生成纪要」自动融合。"/>
+                                            </StackPanel>
+                                        </Border>
+                                    </StackPanel>
+                                </ScrollViewer>
 
                                 <!-- Audio Playback & Bidirectional Sync Pane -->
                                 <Grid x:Name="AudioPane" Visibility="Collapsed">

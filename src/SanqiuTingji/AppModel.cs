@@ -333,7 +333,7 @@ public sealed class AppModel
         if (finishedId != null && Settings.AutoCliNotesOnEnd && ActiveCliReady)
         {
             var snap = Store.Snapshot(finishedId);
-            if (snap is { Lines.Count: > 0 })
+            if (snap is { HasContent: true })
                 _ = GenerateNotesViaCliAsync(finishedId);
         }
     }

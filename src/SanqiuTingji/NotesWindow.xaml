@@ -134,6 +134,7 @@
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
             <!-- Top Control Bar: unified status badge + clock on left, action + minimize on right -->
@@ -227,7 +228,7 @@
                         <ItemsControl x:Name="LinesList">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
-                                    <Border Background="#EBFFFFFF" BorderBrush="#E2E8F4" BorderThickness="1"
+                                    <Border x:Name="CardBorder" Background="#EBFFFFFF" BorderBrush="#E2E8F4" BorderThickness="1"
                                             CornerRadius="12" Padding="12,10" Margin="0,0,0,8">
                                         <StackPanel>
                                             <DockPanel Margin="0,0,0,4">
@@ -241,11 +242,17 @@
                                                     </StackPanel>
                                                 </Border>
                                             </DockPanel>
-                                            <TextBlock Text="{Binding Src}" Foreground="{StaticResource Ink}" FontSize="13.5" LineHeight="21" TextWrapping="Wrap"/>
+                                            <TextBlock x:Name="LineSrcText" Text="{Binding Src}" Foreground="{StaticResource Ink}" FontSize="13.5" LineHeight="21" TextWrapping="Wrap"/>
                                             <TextBlock Text="{Binding Dst}" Visibility="{Binding DstVisibility}" Foreground="{StaticResource Muted}" FontSize="12.5" TextWrapping="Wrap" Margin="0,3,0,0"/>
                                         </StackPanel>
                                     </Border>
                                     <DataTemplate.Triggers>
+                                        <DataTrigger Binding="{Binding IsUserNote}" Value="True">
+                                            <Setter TargetName="CardBorder" Property="Background" Value="#FAFFF9EE"/>
+                                            <Setter TargetName="CardBorder" Property="BorderBrush" Value="#55C96A0A"/>
+                                            <Setter TargetName="CardBorder" Property="BorderThickness" Value="3,1,1,1"/>
+                                            <Setter TargetName="LineSrcText" Property="FontWeight" Value="Medium"/>
+                                        </DataTrigger>
                                         <DataTrigger Binding="{Binding Renamable}" Value="False">
                                             <Setter TargetName="whoChip" Property="Cursor" Value="Arrow"/>
                                             <Setter TargetName="whoChip" Property="ToolTip" Value="{x:Null}"/>
@@ -312,6 +319,48 @@
                     </StackPanel>
                 </Border>
             </Grid>
+
+            <!-- Compact Quick-Jot Dock: temporarily activates IME on click, returns focus on Enter/Esc -->
+            <Border x:Name="QuickJotDock" Grid.Row="4" Visibility="Collapsed"
+                    Background="#EEFFFFFF" BorderBrush="#1816284C" BorderThickness="0,1,0,0"
+                    CornerRadius="0,0,19,19" Padding="12,9,18,10">
+                <StackPanel>
+                    <Border x:Name="QuickJotFrame" Background="#FFFFFF" BorderBrush="#2616284C" BorderThickness="1.2"
+                            CornerRadius="11" Padding="8,5,6,5" PreviewMouseLeftButtonDown="QuickJotFrame_MouseDown">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Border x:Name="QuickJotClockBadge" Background="#FEF1D8" CornerRadius="6" Padding="6,2"
+                                    VerticalAlignment="Center" Margin="0,0,7,0">
+                                <TextBlock x:Name="QuickJotClock" Text="00:00" Foreground="#9A4D00"
+                                           FontSize="11" FontWeight="SemiBold" FontFamily="Consolas, Microsoft YaHei UI"/>
+                            </Border>
+                            <Grid Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock x:Name="QuickJotPlaceholder" Text="记下关键点… Enter 存入"
+                                           Foreground="#7A8499" FontSize="12.5" VerticalAlignment="Center"
+                                           IsHitTestVisible="False" TextTrimming="CharacterEllipsis"/>
+                                <TextBox x:Name="QuickJotBox" Background="Transparent" BorderThickness="0" Padding="0,2"
+                                         FontSize="12.5" Foreground="{StaticResource Ink}" CaretBrush="{StaticResource Primary}"
+                                         TextWrapping="Wrap" MaxHeight="68" VerticalScrollBarVisibility="Auto"
+                                         AcceptsReturn="False" VerticalContentAlignment="Center"
+                                         PreviewMouseLeftButtonDown="QuickJotBox_MouseDown"
+                                         PreviewKeyDown="QuickJotBox_PreviewKeyDown"
+                                         TextChanged="QuickJotBox_TextChanged"/>
+                            </Grid>
+                            <Button x:Name="QuickJotSendBtn" Grid.Column="2" Content="存入" Style="{StaticResource PrimaryBtn}"
+                                    Height="26" Padding="11,0" FontSize="11.5" Margin="7,0,0,0" VerticalAlignment="Center"
+                                    IsEnabled="False" Click="QuickJotSend_Click" ToolTip="存入本场手记（Enter）"/>
+                        </Grid>
+                    </Border>
+                    <DockPanel x:Name="QuickJotFocusHint" Visibility="Collapsed" Margin="4,5,2,0">
+                        <TextBlock DockPanel.Dock="Right" Text="Esc 退出" FontSize="10.5" Foreground="{StaticResource Faint}"/>
+                        <TextBlock Text="输入中 · Enter 存入并归还会议焦点 · Shift+Enter 换行" FontSize="10.5" Foreground="{StaticResource Primary}" TextTrimming="CharacterEllipsis"/>
+                    </DockPanel>
+                </StackPanel>
+            </Border>
         </Grid>
     </Border>
 </Window>

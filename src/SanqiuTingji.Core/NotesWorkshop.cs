@@ -100,7 +100,7 @@ public static class NotesWorkshop
     private const string ChunkOutputInstruction =
         "\nKeep the entire JSON under 4500 characters (hard limit 6000), including all keys. Use short phrases and fewer items as needed, retaining every template section and original evidence ids.\n";
     private const string MergeInstruction =
-        "\nOrdered partial notes (JSON), earliest first. Merge these into full meeting notes. Preserve original L evidence ids and seconds from the original meeting start, never rebase times. Preserve decisions, owners, deadlines and every template section.\n";
+        "\nOrdered partial notes (JSON), earliest first. Merge these into full meeting notes. Preserve original L and N evidence ids and seconds from the original meeting start, never rebase times. Preserve decisions, owners, deadlines and every template section.\n";
 
     public static NotesPromptPackage BuildPackage(
         Session session,
@@ -110,17 +110,31 @@ public static class NotesWorkshop
         int maxChunkChars = DefaultChunkLimit, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(session);
-        if (session.Lines.Count == 0)
-            throw new InvalidOperationException("该会议暂无逐字稿，无法生成纪要提示词。");
+        if (!session.HasContent)
+            throw new InvalidOperationException("该会议暂无逐字稿或手记，无法生成纪要提示词。");
 
         template ??= NoteTemplates.BuiltIn[0];
         var lines = session.Lines;
+        var userNotes = session.UserNotes;
+        var hasUserNotes = userNotes is { Count: > 0 };
         var names = SpeakerLabels.Names(session);
-        var glossarySuffix = BuildGlossarySuffix(lines, template.Id, glossary, ct);
+        var glossarySuffix = BuildGlossarySuffix(lines, userNotes, template.Id, glossary, ct);
 
         var numbers = SpeakerLabels.Numbers(lines);
+        // Pure user-notes meeting (0 transcript lines): build a single prompt directly.
+        if (lines.Count == 0)
+        {
+            var notesOnlyPrompt = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, numbers: numbers, ct: ct, userNotes: userNotes)
+                + glossarySuffix
+                + $"\n\nTask: Write the final meeting notes in {language} and return JSON only.";
+            return new NotesPromptPackage(
+                session.Id, template.Id, template.Name, language,
+                [new NotesPromptChunk(1, 1, 0, 0, notesOnlyPrompt)]);
+        }
+
         // If the transcript alone is too large, don't allocate a doomed full prompt first.
-        var singlePrompt = lines.Sum(l => (long)l.Src.Length) > maxChunkChars ? null : NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, numbers: numbers, ct: ct)
+        var estChars = lines.Sum(l => (long)l.Src.Length) + (userNotes?.Sum(n => (long)(n.Text?.Length ?? 0)) ?? 0);
+        var singlePrompt = estChars > maxChunkChars ? null : NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, numbers: numbers, ct: ct, userNotes: userNotes)
             + glossarySuffix
             + $"\n\nTask: Write the final meeting notes in {language} and return JSON only.";
 
@@ -131,7 +145,9 @@ public static class NotesWorkshop
                 [new NotesPromptChunk(1, 1, 1, lines.Count, singlePrompt)]);
         }
 
-        var skeleton = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, "", numbers, ct)
+        var notesCap = hasUserNotes ? Math.Max(800, maxChunkChars / 5) : 0;
+        var skeleton = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, "", numbers, ct,
+                userNotesOverride: hasUserNotes ? new string('x', Math.Min(notesCap, NotesPrompt.FormatUserNotes(userNotes).Length)) : null)
             + ChunkOutputInstruction + glossarySuffix;
         var capacity = Math.Max(4000, maxChunkChars - skeleton.Length - 200);
 
@@ -161,7 +177,22 @@ public static class NotesWorkshop
         {
             ct.ThrowIfCancellationRequested();
             var (startLine, endLine, transcript) = rawChunks[i];
-            var prompt = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, transcript, numbers, ct)
+            string? chunkNotes = null;
+            if (hasUserNotes)
+            {
+                if (rawChunks.Count == 1)
+                {
+                    chunkNotes = NotesPrompt.FormatUserNotes(userNotes, maxChars: notesCap);
+                }
+                else
+                {
+                    var minT = i == 0 ? double.NegativeInfinity : lines[Math.Max(0, startLine - 1)].T - 30;
+                    var maxT = i == rawChunks.Count - 1 ? double.PositiveInfinity : lines[Math.Min(lines.Count - 1, endLine - 1)].T + 30;
+                    var picked = NotesBatch.SelectUserNotesForRange(userNotes, minT, maxT, includeUntimed: false);
+                    chunkNotes = picked.Count > 0 ? NotesPrompt.FormatUserNotes(userNotes, picked, notesCap) : "";
+                }
+            }
+            var prompt = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, transcript, numbers, ct, userNotesOverride: chunkNotes)
                 + ChunkOutputInstruction
                 + glossarySuffix
                 + $"\n\nTask: This is part {i + 1} of {rawChunks.Count} (lines L{startLine}-L{endLine}). Write partial meeting notes in {language} and return JSON only.";
@@ -184,11 +215,11 @@ public static class NotesWorkshop
 
         template ??= NoteTemplates.BuiltIn[0];
         var names = SpeakerLabels.Names(session);
-        var glossarySuffix = BuildGlossarySuffix(session.Lines, template.Id, glossary, ct);
+        var glossarySuffix = BuildGlossarySuffix(session.Lines, session.UserNotes, template.Id, glossary, ct);
         var cleaned = partialReplies.Select(ExtractJsonText).ToList();
         var joined = MergeInstruction + string.Join("\n\n", cleaned);
 
-        return NotesPrompt.Build(new MeetingNotes(), session.Lines, 0, language, final: true, names, template, session.StartedAt, joined)
+        return NotesPrompt.Build(new MeetingNotes(), session.Lines, 0, language, final: true, names, template, session.StartedAt, joined, ct: ct, userNotes: session.UserNotes)
             + glossarySuffix
             + $"\n\nTask: Merge all partial notes above into the final meeting notes in {language} and return JSON only.";
     }
@@ -201,14 +232,16 @@ public static class NotesWorkshop
     {
         ArgumentNullException.ThrowIfNull(session);
         template ??= NoteTemplates.BuiltIn[0];
-        if (session.Lines.Count == 0)
-            return new NotesImportResult(false, "该会议没有逐字稿，无法校验纪要证据行。");
+        if (!session.HasContent)
+            return new NotesImportResult(false, "该会议没有逐字稿或手记，无法校验纪要证据。");
         if (string.IsNullOrWhiteSpace(rawReply))
             return new NotesImportResult(false, "回复内容为空。");
 
         var jsonText = ExtractJsonText(rawReply);
         var times = session.Lines.Select(l => l.T).ToList();
-        var parsed = NotesPrompt.Parse(jsonText, times, session.Lines[0].T, template);
+        var userNoteTimes = session.UserNotes is { Count: > 0 } un ? un.Select(n => n.T).ToList() : null;
+        var startT = session.Lines.FirstOrDefault()?.T ?? userNoteTimes?.FirstOrDefault(t => t.HasValue) ?? 0;
+        var parsed = NotesPrompt.Parse(jsonText, times, startT, template, userNoteTimes);
         if (parsed == null)
             return new NotesImportResult(false, "未能解析出有效的纪要 JSON，请确认回复包含完整的大括号 JSON 对象。");
 
@@ -222,6 +255,7 @@ public static class NotesWorkshop
             parsed.Title = session.Notes?.Title;
 
         parsed.Covered = session.Lines.Count;
+        parsed.UsedUserNotes = session.UserNotes is { Count: > 0 } ? session.UserNotes.Count : null;
         parsed.UpdatedAt = DateTime.UtcNow;
         parsed.Final = true;
 
@@ -409,10 +443,13 @@ public static class NotesWorkshop
         return a >= 0 && b > a ? text[a..(b + 1)] : text;
     }
 
-    private static string BuildGlossarySuffix(IReadOnlyList<TranscriptLine> lines, string templateId, Glossary? glossary, CancellationToken ct)
+    private static string BuildGlossarySuffix(IReadOnlyList<TranscriptLine> lines, IReadOnlyList<UserNote>? userNotes, string templateId, Glossary? glossary, CancellationToken ct)
     {
         if (glossary == null) return "";
-        var mine = glossary.ForNotes(string.Join("\n", lines.Select(l => l.Src)), templateId, ct);
+        var text = userNotes is { Count: > 0 }
+            ? string.Join("\n", lines.Select(l => l.Src).Concat(userNotes.Select(n => n.Text)))
+            : string.Join("\n", lines.Select(l => l.Src));
+        var mine = glossary.ForNotes(text, templateId, ct);
         return mine.Count == 0
             ? ""
             : "\n\nThe user's glossary — always write these exactly so; a word that sounds like one of them is that word: " + string.Join("; ", mine);

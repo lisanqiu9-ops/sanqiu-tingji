@@ -60,6 +60,7 @@ public partial class MainWindow : Window
         cliTickTimer.Tick += (_, _) => UpdateCliProgressClock();
         toastTimer.Tick += (_, _) => HideGlassToast();
         InitAudioPlayback();
+        InitMemosPane();
         InitMediaImport();
         InitNotices();
         PreviewKeyDown += (_, e) =>
@@ -71,7 +72,7 @@ public partial class MainWindow : Window
                 e.Handled = true;
             }
         };
-        Closed += (_, _) => { DisposeAudioPlayback(); DisposeMediaImport(); DisposeNotices(); model.NotesChanged -= RefreshNotesControls; model.Store.Changed -= QueueStoreRefresh; searchTimer.Stop(); listTimer.Stop(); cliTickTimer.Stop(); toastTimer.Stop(); StopCliMotion(); };
+        Closed += (_, _) => { DisposeAudioPlayback(); DisposeMediaImport(); DisposeNotices(); memoHighlightTimer?.Stop(); model.NotesChanged -= RefreshNotesControls; model.Store.Changed -= QueueStoreRefresh; searchTimer.Stop(); listTimer.Stop(); cliTickTimer.Stop(); toastTimer.Stop(); StopCliMotion(); };
         StateChanged += (_, _) =>
         {
             UpdateMaximizeChrome();
@@ -162,7 +163,8 @@ public partial class MainWindow : Window
     {
         if (TabThumb == null || TabTrack == null) return;
         RadioButton active = TabNotes.IsChecked == true ? TabNotes
-            : TabLines.IsChecked == true ? TabLines : TabAudio;
+            : TabLines.IsChecked == true ? TabLines
+            : TabMemos.IsChecked == true ? TabMemos : TabAudio;
         Motion.MoveSegmentedThumb(TabThumb, TabTrack, active, animate);
     }
 
@@ -245,6 +247,7 @@ public partial class MainWindow : Window
                 {
                     Archived = model.Store.IsArchived(s.Id),
                     HasAudio = SanqiuTingji.Audio.MeetingAudioStore.FindAudioPath(model.Store, s.Id) != null,
+                    UserNoteCount = s.UserNotes?.Count ?? 0,
                 };
             })
             .ToList();
@@ -302,7 +305,8 @@ public partial class MainWindow : Window
         Detail.Visibility = Visibility.Visible;
         EmptyText.Visibility = Visibility.Collapsed;
         if (!TitleBox.IsKeyboardFocused) TitleBox.Text = DisplayTitle(s);
-        UiText.Set(MetaText, "Text", () => L.F("{0:yyyy年M月d日 HH:mm} · 时长 {1} · {2} 句{3}", s.StartedAt.ToLocalTime(), Minutes(s), s.Lines.Count, (s.Id == model.LiveSessionId ? " · 正在记录" : "")) + LibraryMeta(s.Id));
+        var memoMeta = s.UserNotes is { Count: > 0 } unMeta ? $" · {unMeta.Count} 条手记" : "";
+        UiText.Set(MetaText, "Text", () => L.F("{0:yyyy年M月d日 HH:mm} · 时长 {1} · {2} 句{3}", s.StartedAt.ToLocalTime(), Minutes(s), s.Lines.Count, (s.Id == model.LiveSessionId ? " · 正在记录" : "")) + memoMeta + LibraryMeta(s.Id));
         if (switched) lines.Clear();
         shownSession = s;
         var versionState = LoadVersionState(id);
@@ -310,21 +314,23 @@ public partial class MainWindow : Window
         var displayedNotes = viewingVer?.Notes ?? s.Notes;
         var chooseTab = !keepTab && switched;
         var preferNotes = displayedNotes is { IsEmpty: false } || model.NotesRunFor(id) != null || notesOutcomes.ContainsKey(id);
+        var preferMemos = !preferNotes && s.Lines.Count == 0 && (s.UserNotes?.Count ?? 0) > 0;
         if (model.Store.Snapshot(id) is { } snap)
         {
             pendingTranscript = snap;
-            if ((chooseTab ? !preferNotes : TabLines.IsChecked == true) || SearchBox.Text.Trim().Length > 0) SyncVisibleTranscript();
+            if ((chooseTab ? (!preferNotes && !preferMemos) : TabLines.IsChecked == true) || SearchBox.Text.Trim().Length > 0) SyncVisibleTranscript();
             RenderSpeakers(snap);
+            RefreshMemosPane(snap, versionState, switched);
             RefreshAudioPane(snap, switched);
         }
         RenderTemplateBox(s);
         var isBusy = model.NotesRunFor(id) != null || model.Notes.GeneratingId == id;
         RenderVersionChrome(s, versionState, viewingVer, activeVer, isPreview, isBusy);
         RefreshNotesControls();
-        var hasLines = s.Lines.Count > 0;
-        ExportBtn.Visibility = hasLines ? Visibility.Visible : Visibility.Collapsed;
-        NotesTools.Visibility = hasLines ? Visibility.Visible : Visibility.Collapsed;
-        var tabWillSwitch = chooseTab && (preferNotes ? TabNotes.IsChecked != true : TabLines.IsChecked != true);
+        var hasContent = s.HasContent;
+        ExportBtn.Visibility = hasContent ? Visibility.Visible : Visibility.Collapsed;
+        NotesTools.Visibility = hasContent ? Visibility.Visible : Visibility.Collapsed;
+        var tabWillSwitch = chooseTab && (preferNotes ? TabNotes.IsChecked != true : preferMemos ? TabMemos.IsChecked != true : TabLines.IsChecked != true);
         if (switched && !tabWillSwitch) Motion.FadeIn(Detail, ms: 160);
         UiText.Set(NotesBtn, "ToolTip", () => s.Notes?.UpdatedAt is { } at
             ? L.F("保留已有版本并生成新纪要（当前采用版更新于 {0:M月d日 HH:mm}）", at.ToLocalTime())
@@ -336,10 +342,10 @@ public partial class MainWindow : Window
             ? NoteTemplates.BuiltIn.Any(t => t.Id == vtid)
             : model.TemplateFor(s).BuiltIn;
         var key = string.Join("|", s.Id, L.Language, model.Settings.AiMode, model.Ai.HasKey, model.Ai.Describe, model.CliBridgeReady, model.Settings.CliNotesPreset, glossaryRevision, builtIn,
-            viewingVer?.Id ?? "", isPreview,
+            viewingVer?.Id ?? "", isPreview, s.UserNotes?.Count ?? 0,
             string.Join(",", names.OrderBy(n => n.Key).Select(n => $"{n.Key}={n.Value}")),
             displayedNotes is { IsEmpty: false } ? System.Text.Json.JsonSerializer.Serialize(displayedNotes) : "");
-        if (key == notesKey && NotesHost.Content != null) { FinishDetail(chooseTab, preferNotes); return; }
+        if (key == notesKey && NotesHost.Content != null) { FinishDetail(chooseTab, preferNotes, preferMemos); return; }
         notesKey = key;
         var emptyNotesHint = model.Settings.AiMode == AiEngineMode.CloudApi
             ? (model.Ai.HasKey
@@ -350,7 +356,8 @@ public partial class MainWindow : Window
                 : "这场会议还没有纪要。可在「设置 › AI 引擎」选择本机 CLI 或在线云端 API，也可以直接点「手工工坊」手动整理。");
         NotesHost.Content = displayedNotes is { IsEmpty: false } n
             ? NotesRenderer.Build(n, s.StartedAt, 14, cards: true, names: names, localizeHeadings: builtIn,
-                termCard: isPreview ? null : BuildTermCard)
+                termCard: isPreview ? null : BuildTermCard,
+                onUserNoteClick: JumpToUserNote, onTimeClick: JumpToAudioAt)
             : new Border
                 {
                     Style = (Style)FindResource("Panel"),
@@ -360,7 +367,7 @@ public partial class MainWindow : Window
                         Text = emptyNotesHint,
                     },
                 };
-        FinishDetail(chooseTab, preferNotes);
+        FinishDetail(chooseTab, preferNotes, preferMemos);
     }
 
     private void SyncVisibleTranscript()
@@ -392,11 +399,12 @@ public partial class MainWindow : Window
         CliDoneText.Foreground = outcome.Saved ? Theme.OnAir : outcome.Failed ? (Brush)FindResource("Warn") : Theme.Grey;
     }
 
-    private void FinishDetail(bool chooseTab, bool preferNotes)
+    private void FinishDetail(bool chooseTab, bool preferNotes, bool preferMemos = false)
     {
         if (chooseTab)
         {
             if (preferNotes) TabNotes.IsChecked = true;
+            else if (preferMemos) TabMemos.IsChecked = true;
             else TabLines.IsChecked = true;
         }
         QueueSearch();
@@ -435,12 +443,14 @@ public partial class MainWindow : Window
 
     private void Tab_Checked(object sender, RoutedEventArgs e)
     {
-        if (NotesPane == null || AudioPane == null) return;
+        if (NotesPane == null || AudioPane == null || MemosScroll == null) return;
         var notes = TabNotes.IsChecked == true;
         var linesOn = TabLines.IsChecked == true;
+        var memosOn = TabMemos.IsChecked == true;
         var audio = TabAudio.IsChecked == true;
         NotesPane.Visibility = notes ? Visibility.Visible : Visibility.Collapsed;
         LinesScroll.Visibility = linesOn ? Visibility.Visible : Visibility.Collapsed;
+        MemosScroll.Visibility = memosOn ? Visibility.Visible : Visibility.Collapsed;
         AudioPane.Visibility = audio ? Visibility.Visible : Visibility.Collapsed;
         UpdateTabThumb(animate: IsLoaded);
         if (linesOn) SyncVisibleTranscript();
@@ -450,6 +460,7 @@ public partial class MainWindow : Window
         {
             if (notes) Motion.Reveal(NotesHost, offsetY: 5, ms: 170);
             else if (linesOn) Motion.FadeIn(LinesScroll, ms: 140);
+            else if (memosOn) Motion.FadeIn(MemosScroll, ms: 140);
             else Motion.FadeIn(AudioPane, ms: 140);
         }
     }
@@ -1245,7 +1256,7 @@ public partial class MainWindow : Window
     private void HeaderToolbar_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (NotesTools == null) return;
-        var compact = e.NewSize.Width < 780;
+        var compact = e.NewSize.Width < 870;
         Grid.SetRow(NotesTools, compact ? 1 : 0);
         Grid.SetColumn(NotesTools, compact ? 0 : 1);
         Grid.SetColumnSpan(NotesTools, compact ? 2 : 1);

@@ -47,6 +47,22 @@ public sealed class LineFix
     }
 }
 
+/// One manual note jotted by the user during or after a meeting.
+public sealed class UserNote
+{
+    public string Id { get; set; } = "";
+    /// Optional seconds from the start of the session when jotted live; null for post-meeting notes.
+    public double? T { get; set; }
+    public string Text { get; set; } = "";
+    public DateTime CreatedAt { get; set; }
+    public DateTime? UpdatedAt { get; set; }
+
+    public UserNote Clone() => new()
+    {
+        Id = Id, T = T, Text = Text, CreatedAt = CreatedAt, UpdatedAt = UpdatedAt,
+    };
+}
+
 public sealed class Session
 {
     public string Id { get; set; } = "";
@@ -57,6 +73,9 @@ public sealed class Session
     public DateTime? CreatedAt { get; set; }
     [JsonIgnore] public DateTime AddedAt => (CreatedAt ?? StartedAt).ToUniversalTime();
     public List<TranscriptLine> Lines { get; set; } = [];
+    /// User's own notes jotted during or after the meeting (absent in JSON when empty).
+    public List<UserNote>? UserNotes { get; set; }
+    [JsonIgnore] public bool HasContent => Lines.Count > 0 || (UserNotes is { Count: > 0 });
     public bool HasAudio { get; set; }
     public MeetingNotes? Notes { get; set; }
     public bool? Renamed { get; set; }
@@ -222,9 +241,9 @@ public sealed partial class SessionStore
             var now = DateTime.UtcNow;
             s.RecordedSeconds = recordedSeconds;
             s.EndedAt = at is { } a ? new DateTime(Math.Min(now.Ticks, Math.Max(s.StartedAt.Ticks, a.ToUniversalTime().Ticks)), DateTimeKind.Utc) : now;
-            if (s.Lines.Count == 0)
+            if (!s.HasContent)
             {
-                // Nothing was said: don't keep an empty meeting around.
+                // Nothing was said or jotted: don't keep an empty meeting around.
                 sessions.Remove(s);
                 try { Directory.Delete(Folder(s.Id), true); } catch { }
                 id = null;
@@ -279,7 +298,80 @@ public sealed partial class SessionStore
         foreach (var v in voices) s.VoiceNames[v.ToString()] = trimmed;
     });
 
-    /// A snapshot of a meeting safe to read on any thread (lines copied).
+    /// A copy of a meeting's user notes, safe to read on any thread.
+    public List<UserNote> UserNotesOf(string id)
+    {
+        lock (gate) return sessions.FirstOrDefault(s => s.Id == id)?.UserNotes?.Select(n => n.Clone()).ToList() ?? [];
+    }
+
+    /// Appends a user note and persists immediately so manual input is never lost.
+    public UserNote? AddUserNote(string id, string text, double? atSeconds = null)
+    {
+        var trimmed = text?.Trim() ?? "";
+        if (trimmed.Length == 0) return null;
+        double? t = atSeconds is { } sec && double.IsFinite(sec) && sec >= 0 ? Math.Round(sec, 2) : null;
+        UserNote? added = null;
+        lock (gate)
+        {
+            var s = sessions.FirstOrDefault(x => x.Id == id);
+            if (s == null) return null;
+            s.UserNotes ??= [];
+            var note = new UserNote
+            {
+                Id = Guid.NewGuid().ToString("N")[..8],
+                T = t,
+                Text = trimmed,
+                CreatedAt = DateTime.UtcNow,
+            };
+            s.UserNotes.Add(note);
+            added = note.Clone();
+        }
+        SaveNow(id);
+        Changed?.Invoke();
+        return added;
+    }
+
+    public bool UpdateUserNote(string id, string noteId, string text)
+    {
+        var trimmed = text?.Trim() ?? "";
+        if (trimmed.Length == 0) return false;
+        var updated = false;
+        lock (gate)
+        {
+            var note = sessions.FirstOrDefault(x => x.Id == id)?.UserNotes?.FirstOrDefault(n => n.Id == noteId);
+            if (note == null) return false;
+            if (note.Text == trimmed) return true;
+            note.Text = trimmed;
+            note.UpdatedAt = DateTime.UtcNow;
+            updated = true;
+        }
+        if (updated)
+        {
+            SaveNow(id);
+            Changed?.Invoke();
+        }
+        return updated;
+    }
+
+    public bool DeleteUserNote(string id, string noteId)
+    {
+        var removed = false;
+        lock (gate)
+        {
+            var s = sessions.FirstOrDefault(x => x.Id == id);
+            if (s?.UserNotes == null) return false;
+            removed = s.UserNotes.RemoveAll(n => n.Id == noteId) > 0;
+            if (removed && s.UserNotes.Count == 0) s.UserNotes = null;
+        }
+        if (removed)
+        {
+            SaveNow(id);
+            Changed?.Invoke();
+        }
+        return removed;
+    }
+
+    /// A snapshot of a meeting safe to read on any thread (lines and user notes copied).
     public Session? Snapshot(string id)
     {
         lock (gate)
@@ -288,6 +380,7 @@ public sealed partial class SessionStore
             return s == null ? null : new Session
             {
                 Id = s.Id, Title = s.Title, StartedAt = s.StartedAt, EndedAt = s.EndedAt, CreatedAt = s.CreatedAt, Lines = s.Lines.ToList(),
+                UserNotes = s.UserNotes is { Count: > 0 } un ? un.Select(n => n.Clone()).ToList() : null,
                 RecordedSeconds = s.RecordedSeconds, HasAudio = s.HasAudio, Notes = s.Notes, Renamed = s.Renamed, TemplateId = s.TemplateId,
                 VoiceNames = s.VoiceNames == null ? null : new(s.VoiceNames),
                 VoiceGuesses = s.VoiceGuesses == null ? null : new(s.VoiceGuesses),

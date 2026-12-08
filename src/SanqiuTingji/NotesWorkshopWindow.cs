@@ -29,9 +29,9 @@ public sealed class NotesWorkshopWindow : Window
     public static NotesImportResult? ShowForResult(Window? owner, AppModel model, string sessionId)
     {
         var snap = model.Store.Snapshot(sessionId);
-        if (snap == null || snap.Lines.Count == 0)
+        if (snap == null || !snap.HasContent)
         {
-            Dialog.Confirm(owner, "暂无逐字稿", "这场会议还没有识别到语音内容，录完或导入音视频后再生成纪要。", "确定");
+            Dialog.Confirm(owner, "暂无逐字稿或手记", "这场会议还没有语音逐字稿或手记，录完、导入音视频或写下几条手记后再生成纪要。", "确定");
             return null;
         }
         var win = new NotesWorkshopWindow(model, snap) { Owner = owner?.IsVisible == true ? owner : null };
@@ -74,11 +74,12 @@ public sealed class NotesWorkshopWindow : Window
             FontSize = 17, FontWeight = FontWeights.SemiBold, Foreground = Theme.Ink,
             TextTrimming = TextTrimming.CharacterEllipsis,
         });
+        var noteSummary = snapshot.UserNotes is { Count: > 0 } un ? $" + {un.Count} 条手记" : "";
         header.Children.Add(new TextBlock
         {
             Text = package.IsChunked
-                ? $"本场共 {snapshot.Lines.Count} 句（超长会议，已自动切分为 {package.Chunks.Count} 段）。请依次复制每段提示词发给 Gemini / OpenAI / Muse，把每段 JSON 粘回保存，最后合并写入。"
-                : $"本场共 {snapshot.Lines.Count} 句。点下方「一键复制提示词」发给你的 Gemini / OpenAI / Muse 订阅窗口，把回复粘回下方即可自动渲染纪要卡片并支持导出 Word。",
+                ? $"本场共 {snapshot.Lines.Count} 句{noteSummary}（超长会议，已自动切分为 {package.Chunks.Count} 段）。请依次复制每段提示词发给 Gemini / OpenAI / Muse，把每段 JSON 粘回保存，最后合并写入。"
+                : $"本场共 {snapshot.Lines.Count} 句{noteSummary}。点下方「一键复制提示词」发给你的 Gemini / OpenAI / Muse 订阅窗口，把回复粘回下方即可自动渲染纪要卡片并支持导出 Word。",
             FontSize = 12.5, Foreground = Theme.Grey, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0),
         });
         Grid.SetRow(header, 0);

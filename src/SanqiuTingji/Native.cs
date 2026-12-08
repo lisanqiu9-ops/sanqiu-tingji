@@ -29,6 +29,9 @@ internal static class Native
 
     [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint affinity);
     [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
     [DllImport("dwmapi.dll")] private static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS margins);
@@ -101,6 +104,33 @@ internal static class Native
     {
         var hwnd = new WindowInteropHelper(w).EnsureHandle();
         SetWindowLong(hwnd, GWL_EXSTYLE, GetWindowLong(hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
+    }
+
+    /// Temporarily allows a non-activating floating panel to receive keyboard / Chinese IME focus,
+    /// returning the previous foreground window handle so focus can be restored after typing.
+    public static IntPtr BeginFloatingInput(Window w)
+    {
+        var hwnd = new WindowInteropHelper(w).Handle;
+        if (hwnd == IntPtr.Zero) return IntPtr.Zero;
+        var prev = GetForegroundWindow();
+        if (prev == hwnd) prev = IntPtr.Zero;
+        var style = GetWindowLong(hwnd, GWL_EXSTYLE);
+        SetWindowLong(hwnd, GWL_EXSTYLE, (style & ~WS_EX_NOACTIVATE) | WS_EX_TOOLWINDOW);
+        SetForegroundWindow(hwnd);
+        return prev;
+    }
+
+    /// Restores WS_EX_NOACTIVATE on the floating panel and optionally hands focus back to the previous app.
+    public static void EndFloatingInput(Window w, IntPtr restoreForeground)
+    {
+        var hwnd = new WindowInteropHelper(w).Handle;
+        if (hwnd != IntPtr.Zero)
+        {
+            var style = GetWindowLong(hwnd, GWL_EXSTYLE);
+            SetWindowLong(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
+        }
+        if (restoreForeground != IntPtr.Zero && restoreForeground != hwnd && IsWindow(restoreForeground))
+            SetForegroundWindow(restoreForeground);
     }
 
     /// Kept out of screen shares and recordings (Windows 10 2004+; older systems show it black).

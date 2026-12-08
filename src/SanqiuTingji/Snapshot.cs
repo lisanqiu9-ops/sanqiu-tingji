@@ -34,7 +34,9 @@ public static class Snapshot
         Save(main, folder, "main-notes", keepOpen: true);
         SaveElement((FrameworkElement)main.NotesHost.Content, folder, "main-notes-terms", Brushes.White);
         main.ShowTab(notes: false);
-        Save(main, folder, "main-lines");
+        Save(main, folder, "main-lines", keepOpen: true);
+        main.ShowMemosTab();
+        Save(main, folder, "main-memos");
         Save(TermFixWindow.ForSnapshot("网管", 2), folder, "term-fix");
         if (latest != null) Save(new SpeakersWindow(model, latest.Id), folder, "speakers");
         Save(new GroupNameWindow(model.Store), folder, "group-new");

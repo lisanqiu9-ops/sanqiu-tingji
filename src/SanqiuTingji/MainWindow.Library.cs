@@ -58,6 +58,7 @@ public partial class MainWindow
                 treeGroups[i].Children[j].Title = children[j].Title;
                 treeGroups[i].Children[j].Meta = children[j].Meta;
                 treeGroups[i].Children[j].HasAudio = children[j].HasAudio;
+                treeGroups[i].Children[j].UserNoteCount = children[j].UserNoteCount;
             }
         }
         return true;

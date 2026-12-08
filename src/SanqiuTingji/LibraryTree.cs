@@ -38,12 +38,27 @@ public sealed class SessionRow(string id, string title, string meta) : LibraryNo
     public string Id { get; } = id;
     private string title = title, meta = meta;
     private bool hasAudio;
+    private int userNoteCount;
     /// Changed in place while a meeting runs (its line count, its title from the notes), so the
     /// list isn't rebuilt for every line.
     public string Title { get => title; set { if (title == value) return; title = value; Raise(nameof(Title)); } }
     public string Meta { get => meta; set { if (meta == value) return; meta = value; Raise(nameof(Meta)); } }
     public bool Archived { get; init; }
     public bool HasAudio { get => hasAudio; set { if (hasAudio == value) return; hasAudio = value; Raise(nameof(HasAudio)); } }
+    public int UserNoteCount
+    {
+        get => userNoteCount;
+        set
+        {
+            if (userNoteCount == value) return;
+            userNoteCount = value;
+            Raise(nameof(UserNoteCount));
+            Raise(nameof(HasUserNotes));
+            Raise(nameof(UserNoteBadge));
+        }
+    }
+    public bool HasUserNotes => userNoteCount > 0;
+    public string UserNoteBadge => $"{userNoteCount} 条手记";
 }
 
 public sealed class SessionGroupNode(string id, string title, IReadOnlyList<SessionRow> children) : LibraryNode
