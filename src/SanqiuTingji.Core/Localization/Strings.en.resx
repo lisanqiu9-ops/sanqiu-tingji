@@ -2374,4 +2374,63 @@ Choose another location, such as D:\Apps\SanqiuTingji.</value>
   <data name="正在取消…" xml:space="preserve"><value>Cancelling…</value></data>
   <data name="生成中…" xml:space="preserve"><value>Generating…</value></data>
   <data name="重新生成" xml:space="preserve"><value>Regenerate</value></data>
+  <data name="语音识别主模型" xml:space="preserve"><value>Speech recognition model</value></data>
+  <data name="语音词表" xml:space="preserve"><value>Vocabulary tokens</value></data>
+  <data name="语音活动检测模型" xml:space="preserve"><value>Voice activity model</value></data>
+  <data name="发言人声纹模型" xml:space="preserve"><value>Speaker voiceprint model</value></data>
+  <data name="正在校验文件…" xml:space="preserve"><value>Verifying file…</value></data>
+  <data name="校验不一致，正在重新获取该文件…" xml:space="preserve"><value>Checksum mismatch, re-downloading cleanly…</value></data>
+  <data name="连接波动，正在断点续传…" xml:space="preserve"><value>Connection hiccup, resuming download…</value></data>
+  <data name="线路超时，正在切换备用源…" xml:space="preserve"><value>Mirror timed out, switching to fallback…</value></data>
+  <data name="连接重试中，将自动断点续传…" xml:space="preserve"><value>Retrying connection with automatic resume…</value></data>
+  <data name="导入本地模型…" xml:space="preserve"><value>Import local models…</value></data>
+  <data name="打开模型目录" xml:space="preserve"><value>Open models folder</value></data>
+  <data name="已保留已下载部分，可点「重新下载」继续断点续传，或点「导入本地模型…」直接导入离线文件。" xml:space="preserve"><value>Partial download kept. Click Retry to resume, or import local model files offline.</value></data>
+  <data name="若当前网络较慢，也可从已下载模型的电脑复制 models 文件夹后点击「导入本地模型…」。" xml:space="preserve"><value>If the network is slow, copy the models folder from another PC and import it here.</value></data>
+  <data name="支持断点续传；若网络较慢也可点击「导入本地模型…」离线导入。" xml:space="preserve"><value>Supports automatic resume, or import local model files offline.</value></data>
+  <data name="正在下载 {0}（{1}/{2}） · {3} / {4} MB · {5}" xml:space="preserve"><value>Downloading {0} ({1}/{2}) · {3} / {4} MB · {5}</value></data>
+  <data name="正在下载 {0}（{1}/{2}） · {3} / {4} MB" xml:space="preserve"><value>Downloading {0} ({1}/{2}) · {3} / {4} MB</value></data>
+  <data name="当前线路：{0}（支持自动断点续传）" xml:space="preserve"><value>Mirror: {0} (auto-resume enabled)</value></data>
+  <data name="选择包含模型文件的文件夹（如 models 目录）" xml:space="preserve"><value>Select the folder containing model files (e.g. models)</value></data>
+  <data name="正在校验并导入本地模型…" xml:space="preserve"><value>Verifying and importing local models…</value></data>
+  <data name="已导入 {0} 个模型文件，仍缺少 {1} 个，请点「重新下载」补齐或继续导入其余文件。" xml:space="preserve"><value>Imported {0} file(s); {1} still missing. Retry download or import the remaining files.</value></data>
+  <data name="已导入 {0} 个模型文件，仍缺少 {1} 个" xml:space="preserve"><value>Imported {0} file(s); {1} still missing</value></data>
+  <data name="所选文件夹中未找到可校验通过的模型文件，请选择包含 .onnx 的 models 文件夹。" xml:space="preserve"><value>No verified model files found in that folder. Select a models folder containing .onnx files.</value></data>
+  <data name="导入本地模型失败：" xml:space="preserve"><value>Failed to import local models: </value></data>
+  <data name="✓ 本地模型已导入并就绪" xml:space="preserve"><value>✓ Local models imported and ready</value></data>
+  <data name="识别语言偏好" xml:space="preserve"><value>Speech language hint</value></data>
+  <data name="默认「中文 / 中英混合优先」：中文与英文都能准确识别、解码更快，且不会把短句误判成日韩语导致漏句。" xml:space="preserve"><value>Default "Chinese / CN+EN priority" keeps both Chinese and English accurate, decodes faster, and avoids misclassifying short utterances as Japanese/Korean.</value></data>
+  <data name="中文 / 中英混合优先（推荐）" xml:space="preserve"><value>Chinese / CN+EN priority (Recommended)</value></data>
+  <data name="多语种自动（中 / 英 / 粤 / 日 / 韩）" xml:space="preserve"><value>Multilingual auto (zh / en / yue / ja / ko)</value></data>
+  <data name="英语优先" xml:space="preserve"><value>English priority</value></data>
+  <data name="粤语优先" xml:space="preserve"><value>Cantonese priority</value></data>
+  <data name="AI 精校" xml:space="preserve"><value>AI Polish</value></data>
+  <data name="重新精校" xml:space="preserve"><value>Re-polish</value></data>
+  <data name="还原原文" xml:space="preserve"><value>Restore raw</value></data>
+  <data name="精校" xml:space="preserve"><value>Polished</value></data>
+  <data name="AI 上下文精校 · 原识别文本：{0}" xml:space="preserve"><value>AI polished · Original ASR: {0}</value></data>
+  <data name="正在取消云端 API 精校…" xml:space="preserve"><value>Cancelling cloud API polishing…</value></data>
+  <data name="正在取消本地 CLI 精校…" xml:space="preserve"><value>Cancelling local CLI polishing…</value></data>
+  <data name="本场会议正在精校逐字稿。" xml:space="preserve"><value>This meeting's transcript is already being polished.</value></data>
+  <data name="未找到该会议记录。" xml:space="preserve"><value>Meeting record not found.</value></data>
+  <data name="正在上下文精校逐字稿…" xml:space="preserve"><value>Polishing transcript with context…</value></data>
+  <data name="正在精校第 {0}/{1} 段逐字稿…" xml:space="preserve"><value>Polishing transcript section {0}/{1}…</value></data>
+  <data name="逐字稿精校失败：{0}" xml:space="preserve"><value>Transcript polishing failed: {0}</value></data>
+  <data name="AI 返回的精校格式无法解析，请稍后重试。" xml:space="preserve"><value>Could not parse the AI polishing reply. Try again later.</value></data>
+  <data name="精校完成：修正 {0} 句（其中 {1} 段跳过），可随时一键还原原文。" xml:space="preserve"><value>Polished {0} line(s) ({1} section(s) skipped). Original text can be restored anytime.</value></data>
+  <data name="精校完成：共修正 {0} 句，原识别文本已保留。" xml:space="preserve"><value>Polished {0} line(s). Original ASR text is preserved.</value></data>
+  <data name="精校完成：当前逐字稿未发现明显错字。" xml:space="preserve"><value>Polishing finished: no clear transcription errors found.</value></data>
+  <data name="已取消逐字稿精校。" xml:space="preserve"><value>Transcript polishing cancelled.</value></data>
+  <data name="已还原 {0} 句精校前的原始识别文本" xml:space="preserve"><value>Restored {0} line(s) to original ASR text</value></data>
+  <data name="实时记录中 · 共 {0} 句（结束收听后可进行 AI 上下文精校）" xml:space="preserve"><value>Recording live · {0} lines (AI polish available after ending)</value></data>
+  <data name="共 {0} 句 · 悬停「精校」可查看原识别文本" xml:space="preserve"><value>{0} lines · Hover "Polished" to view original ASR text</value></data>
+  <data name="已精校 {0} 句" xml:space="preserve"><value>{0} polished</value></data>
+  <data name="请先结束收听，再对逐字稿进行 AI 精校。" xml:space="preserve"><value>Stop listening first before running AI polish.</value></data>
+  <data name="尚未配置云端大模型" xml:space="preserve"><value>Cloud AI not configured</value></data>
+  <data name="AI 精校需要复用已配置的云端 API 或本地 CLI（仅发送逐字稿文本，音频永不离开电脑）。现在前往「设置 › AI 引擎」配置吗？" xml:space="preserve"><value>AI polishing uses your configured cloud API or local CLI (text only; audio never leaves this PC). Open Settings › AI Engine now?</value></data>
+  <data name="尚未配置本地 AI CLI" xml:space="preserve"><value>Local AI CLI not configured</value></data>
+  <data name="当前为「本地 CLI 桥接」模式但尚未就绪。请前往「设置 › AI 引擎」点选本机 CLI 工具或切换至云端 API。" xml:space="preserve"><value>Local CLI bridge is not ready. Open Settings › AI Engine to pick a CLI tool or switch to cloud API.</value></data>
+  <data name="还原为原始语音识别文本？" xml:space="preserve"><value>Restore original ASR text?</value></data>
+  <data name="将把本场会议中被 AI 精校过的 {0} 句逐字稿恢复为精校前的原识别文本。" xml:space="preserve"><value>This will revert {0} AI-polished line(s) back to the original speech recognition text.</value></data>
+  <data name="确认还原" xml:space="preserve"><value>Restore</value></data>
 </root>

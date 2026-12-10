@@ -1,4 +1,7 @@
+using Microsoft.Win32;
 using SanqiuTingji.Localization;
+using SanqiuTingji.Speech;
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -12,6 +15,10 @@ public partial class SetupWindow : Window
     private readonly AppModel model;
     private readonly StackPanel[] pages;
     private CancellationTokenSource? download;
+    private Task? downloadTask;
+    private bool importingModels;
+    private string? lastModelError;
+    private string? lastModelNotice;
     private int page;
 
     public SetupWindow(AppModel model)
@@ -91,42 +98,180 @@ public partial class SetupWindow : Window
     private void RenderModels()
     {
         var ready = model.Models.Ready;
-        if (ready) ModelProgress.Value = 1;
-        if (ready) UiText.Set(ModelText, "Text", () => L.T("✓ 模型已就绪"));
-        else if (download == null) UiText.Set(ModelText, "Text", () => L.T("尚未下载"));
-        ModelBtn.Visibility = ready || download != null ? Visibility.Collapsed : Visibility.Visible;
+        var busy = download != null || importingModels;
+        if (ready)
+        {
+            ModelProgress.Value = 1;
+            ModelText.Foreground = Theme.OnAir;
+            UiText.Set(ModelText, "Text", () => L.T("✓ 模型已就绪"));
+            UiText.Set(ModelSubText, "Text", () => "");
+            ModelSubText.Visibility = Visibility.Collapsed;
+        }
+        else if (!busy)
+        {
+            if (!string.IsNullOrWhiteSpace(lastModelError))
+            {
+                ModelText.Foreground = Theme.Warn;
+                var err = lastModelError;
+                UiText.Set(ModelText, "Text", () => err);
+                UiText.Set(ModelSubText, "Text", () => L.T("已保留已下载部分，可点「重新下载」继续断点续传，或点「导入本地模型…」直接导入离线文件。"));
+                ModelSubText.Visibility = Visibility.Visible;
+            }
+            else if (!string.IsNullOrWhiteSpace(lastModelNotice))
+            {
+                ModelText.Foreground = Theme.Grey;
+                var note = lastModelNotice;
+                UiText.Set(ModelText, "Text", () => note);
+                UiText.Set(ModelSubText, "Text", () => L.T("若当前网络较慢，也可从已下载模型的电脑复制 models 文件夹后点击「导入本地模型…」。"));
+                ModelSubText.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                ModelText.Foreground = Theme.Grey;
+                UiText.Set(ModelText, "Text", () => L.T("尚未下载"));
+                UiText.Set(ModelSubText, "Text", () => L.T("支持断点续传；若网络较慢也可点击「导入本地模型…」离线导入。"));
+                ModelSubText.Visibility = Visibility.Visible;
+            }
+        }
+        ModelBtn.Visibility = ready || busy ? Visibility.Collapsed : Visibility.Visible;
+        ImportModelBtn.Visibility = ready ? Visibility.Collapsed : Visibility.Visible;
+        ImportModelBtn.IsEnabled = !importingModels;
+        OpenModelDirBtn.Visibility = ready ? Visibility.Collapsed : Visibility.Visible;
+        ModelActionRow.Visibility = ready ? Visibility.Collapsed : Visibility.Visible;
         TryBtn.IsEnabled = ready;
         // The first step can't be skipped: nothing works without the models.
         NextBtn.IsEnabled = page != 0 || ready;
         UiText.Set(DoneHint, "Text", () => page == 0 && !ready ? L.T("下载完成后才能继续") : "");
     }
 
-    private async Task Download()
+    private Task Download()
     {
-        download = new CancellationTokenSource();
+        if (download != null || importingModels) return Task.CompletedTask;
+        downloadTask = DownloadCoreAsync();
+        return downloadTask;
+    }
+
+    private async Task DownloadCoreAsync()
+    {
+        var cts = new CancellationTokenSource();
+        download = cts;
+        lastModelError = null;
+        lastModelNotice = null;
+        ModelText.Foreground = Theme.Grey;
+        ModelSubText.Visibility = Visibility.Visible;
+        UiText.Set(ModelSubText, "Text", () => L.T("支持断点续传；若网络较慢也可点击「导入本地模型…」离线导入。"));
         RenderModels();
-        var progress = new Progress<(long Done, long Total)>(p =>
+
+        var progress = new Progress<ModelStore.DownloadProgress>(p =>
         {
-            ModelProgress.Value = (double)p.Done / p.Total;
-            UiText.Set(ModelText, "Text", () => L.F("下载中  {0} / {1} MB", p.Done / 1_048_576, p.Total / 1_048_576));
+            if (download != cts) return;
+            ModelProgress.Value = p.Total > 0 ? (double)p.Done / p.Total : 0;
+            var speed = FormatSpeed(p.BytesPerSecond);
+            var line = speed.Length > 0
+                ? L.F("正在下载 {0}（{1}/{2}） · {3} / {4} MB · {5}", p.FileName, p.FileIndex, p.FileCount, p.Done / 1_048_576, p.Total / 1_048_576, speed)
+                : L.F("正在下载 {0}（{1}/{2}） · {3} / {4} MB", p.FileName, p.FileIndex, p.FileCount, p.Done / 1_048_576, p.Total / 1_048_576);
+            UiText.Set(ModelText, "Text", () => line);
+
+            var sub = !string.IsNullOrWhiteSpace(p.Note)
+                ? p.Note
+                : !string.IsNullOrWhiteSpace(p.SourceHost)
+                    ? L.F("当前线路：{0}（支持自动断点续传）", p.SourceHost)
+                    : L.T("支持断点续传；若网络较慢也可点击「导入本地模型…」离线导入。");
+            UiText.Set(ModelSubText, "Text", () => sub);
+            ModelSubText.Visibility = Visibility.Visible;
         });
+
         try
         {
-            await model.Models.Download(progress, download.Token);
+            await model.Models.Download(progress, cts.Token);
             UiText.Set(ModelText, "Text", () => L.T("正在加载模型…"));
+            UiText.Set(ModelSubText, "Text", () => "");
             await model.EnsureEngines();
         }
         catch (OperationCanceledException) { }
         catch (Exception e)
         {
-            UiText.Set(ModelText, "Text", () => L.T("下载失败：") + (e.InnerException?.Message ?? e.Message) + L.T("。请检查网络后点「重新下载」。"));
+            lastModelError = L.T("下载失败：") + (e.InnerException?.Message ?? e.Message);
         }
-        download = null;
-        RenderModels();
-        RenderSteps();
+        finally
+        {
+            if (download == cts) download = null;
+            cts.Dispose();
+            RenderModels();
+            RenderSteps();
+        }
+    }
+
+    private static string FormatSpeed(double bytesPerSecond)
+    {
+        if (bytesPerSecond < 1024) return "";
+        if (bytesPerSecond >= 1_048_576) return $"{bytesPerSecond / 1_048_576:F1} MB/s";
+        return $"{bytesPerSecond / 1024:F0} KB/s";
     }
 
     private void Model_Click(object sender, RoutedEventArgs e) => _ = Download();
+
+    private async void ImportModel_Click(object sender, RoutedEventArgs e)
+    {
+        if (importingModels) return;
+        var dialog = new OpenFolderDialog
+        {
+            Title = L.T("选择包含模型文件的文件夹（如 models 目录）"),
+            Multiselect = false,
+        };
+        if (dialog.ShowDialog(this) != true || string.IsNullOrWhiteSpace(dialog.FolderName)) return;
+
+        importingModels = true;
+        lastModelError = null;
+        lastModelNotice = null;
+        var prevDownload = download;
+        var prevTask = downloadTask;
+        prevDownload?.Cancel();
+        RenderModels();
+
+        ModelText.Foreground = Theme.Grey;
+        UiText.Set(ModelText, "Text", () => L.T("正在校验并导入本地模型…"));
+        UiText.Set(ModelSubText, "Text", () => dialog.FolderName);
+        ModelSubText.Visibility = Visibility.Visible;
+
+        try
+        {
+            if (prevTask != null)
+            {
+                try { await prevTask; } catch { }
+            }
+            var res = await model.Models.TryImportFromAsync(dialog.FolderName);
+            if (model.Models.Ready)
+            {
+                UiText.Set(ModelText, "Text", () => L.T("正在加载模型…"));
+                await model.EnsureEngines();
+            }
+            else if (res.Imported > 0)
+            {
+                lastModelNotice = L.F("已导入 {0} 个模型文件，仍缺少 {1} 个，请点「重新下载」补齐或继续导入其余文件。", res.Imported, res.Missing);
+            }
+            else
+            {
+                lastModelNotice = L.T("所选文件夹中未找到可校验通过的模型文件，请选择包含 .onnx 的 models 文件夹。");
+            }
+        }
+        catch (Exception ex)
+        {
+            lastModelError = L.T("导入本地模型失败：") + ex.Message;
+        }
+        finally
+        {
+            importingModels = false;
+            RenderModels();
+            RenderSteps();
+        }
+    }
+
+    private void OpenModelDir_Click(object sender, RoutedEventArgs e)
+    {
+        Directory.CreateDirectory(model.Models.Root);
+        Native.Open(model.Models.Root);
+    }
 
     private async void Try_Click(object sender, RoutedEventArgs e)
     {

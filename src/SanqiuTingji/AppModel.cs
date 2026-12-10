@@ -26,6 +26,37 @@ public sealed class AppModel
     public NotesEngine Notes { get; }
     public MeetingController? Meeting { get; private set; }
     public Recognizer? Recognizer { get; private set; }
+    private readonly object voiceprintsGate = new();
+    private Voiceprints? sharedVoiceprints;
+    private bool voiceprintsFailed;
+
+    /// Returns a lazily loaded shared CAM++ voiceprints engine (reused across live listening and offline imports).
+    public Voiceprints? GetVoiceprints()
+    {
+        lock (voiceprintsGate)
+        {
+            if (sharedVoiceprints != null || voiceprintsFailed || !Models.Ready) return sharedVoiceprints;
+            try { sharedVoiceprints = new Voiceprints(Models); }
+            catch (Exception e)
+            {
+                voiceprintsFailed = true;
+                Log.Debug($"voiceprint model failed to load: {e.Message}");
+            }
+            return sharedVoiceprints;
+        }
+    }
+
+    /// Applies the user's preferred SenseVoice language hint in the background without blocking UI.
+    public void UpdateSpeechLanguage()
+    {
+        var lang = Settings.SpeechLanguage;
+        if (Recognizer is not { } rec) return;
+        _ = Task.Run(() =>
+        {
+            try { rec.SetLanguage(lang); }
+            catch (Exception e) { Log.Debug($"recognizer: language switch failed {e.Message}"); }
+        });
+    }
     /// The user's own notes templates (built-in ones are in `NoteTemplates.BuiltIn`).
     public List<NoteTemplate> MyTemplates { get; } = NoteTemplates.LoadMine();
     /// The user's glossary: recognition is corrected against it, translations and notes follow it.
@@ -57,6 +88,7 @@ public sealed class AppModel
     public event Action<MeetingController.Subtitle>? Subtitle;
     public event Action<string>? LineChanged;
     public event Action? NotesChanged;
+    public event Action? PolishChanged;
     public event Action<string>? Toast;
     public event Action<MeetingEndWatch.Pending?>? EndPending;
 
@@ -95,6 +127,116 @@ public sealed class AppModel
         if (NotesRunFor(id) is not { IsCancelling: false } run) return;
         run.Cancel();
         NotesChanged?.Invoke();
+    }
+
+    public sealed class PolishRun(AiEngineMode mode, CancellationToken external) : IDisposable
+    {
+        internal CancellationTokenSource Source { get; } = CancellationTokenSource.CreateLinkedTokenSource(external);
+        public bool IsCancelling => Source.IsCancellationRequested;
+        internal void Cancel() => _ = Source.CancelAsync();
+        internal string Progress { get; set; } = "正在准备逐字稿精校…";
+        public string Status => IsCancelling
+            ? L.T(mode == AiEngineMode.CloudApi ? "正在取消云端 API 精校…" : "正在取消本地 CLI 精校…")
+            : Progress;
+        public void Dispose() => Source.Dispose();
+    }
+    private readonly Dictionary<string, PolishRun> polishRuns = [];
+    private readonly SemaphoreSlim polishSlot = new(1, 1);
+    public PolishRun? PolishRunFor(string id) => polishRuns.GetValueOrDefault(id);
+
+    public void CancelPolish(string id)
+    {
+        ui.VerifyAccess();
+        if (PolishRunFor(id) is not { IsCancelling: false } run) return;
+        run.Cancel();
+        PolishChanged?.Invoke();
+    }
+
+    public async Task<TranscriptPolish.PolishResult> PolishTranscriptAsync(string sessionId, CancellationToken ct = default)
+    {
+        ui.VerifyAccess();
+        if (polishRuns.ContainsKey(sessionId))
+            return new(false, 0, 0, 0, L.T("本场会议正在精校逐字稿。"));
+        var mode = Settings.AiMode;
+        if (mode == AiEngineMode.CloudApi && !Ai.HasKey)
+            return new(false, 0, 0, 0, L.T("尚未配置云端 API Key。"));
+        if (mode == AiEngineMode.LocalCli && !CliBridgeReady)
+            return new(false, 0, 0, 0, L.T("本地 CLI 未配置，请前往设置。"));
+
+        using var run = new PolishRun(mode, ct);
+        polishRuns.Add(sessionId, run);
+        var token = run.Source.Token;
+        var acquired = false;
+        try
+        {
+            PolishChanged?.Invoke();
+            await polishSlot.WaitAsync(token);
+            acquired = true;
+            token.ThrowIfCancellationRequested();
+
+            void Progress(string message) => Ui(() =>
+            {
+                if (PolishRunFor(sessionId) != run || run.IsCancelling) return;
+                run.Progress = message;
+                PolishChanged?.Invoke();
+            });
+
+            Func<string, CancellationToken, Task<string>> runner;
+            int maxChunkChars;
+            if (mode == AiEngineMode.CloudApi)
+            {
+                maxChunkChars = TranscriptPolish.DefaultCloudChunkChars;
+                runner = (prompt, c) => Ai.Chat(
+                    prompt,
+                    "Output only the strict JSON object with the edits array.",
+                    AiClient.Priority.Notes,
+                    json: true,
+                    maxTokens: 4096,
+                    timeout: TimeSpan.FromSeconds(90),
+                    ct: c,
+                    temperature: 0.1,
+                    allowThinking: false);
+            }
+            else
+            {
+                var config = CliBridge.FromSettings(Settings);
+                if (!config.IsReady) return new(false, 0, 0, 0, L.T("本地 CLI 未配置，请前往设置。"));
+                maxChunkChars = Math.Min(TranscriptPolish.DefaultCliChunkChars, Math.Max(3000, config.RecommendedMaxChunkChars / 2));
+                var cliRunner = CliBridge.CreateRunner(config);
+                runner = (prompt, c) => cliRunner.RunAsync(prompt, c);
+            }
+
+            var result = await Task.Run(() => TranscriptPolish.PolishWithRunnerAsync(
+                Store, sessionId, runner, Glossary, maxChunkChars, Progress, token), token);
+            if (result.Success) Say(result.Message);
+            return result;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return new(false, 0, 0, 0, L.T("已取消逐字稿精校。"));
+        }
+        catch (Exception e)
+        {
+            Log.Debug($"polish: {mode} failed ({e.GetType().Name})");
+            return new(false, 0, 0, 0, L.F("逐字稿精校失败：{0}", e.Message));
+        }
+        finally
+        {
+            if (acquired) polishSlot.Release();
+            polishRuns.Remove(sessionId);
+            PolishChanged?.Invoke();
+        }
+    }
+
+    public int RestorePolishedTranscript(string sessionId)
+    {
+        var count = TranscriptPolish.RestoreOriginal(Store, sessionId);
+        if (count > 0)
+        {
+            Say(L.F("已还原 {0} 句精校前的原始识别文本", count));
+            PolishChanged?.Invoke();
+        }
+        return count;
     }
 
     public Task<NotesImportResult> GenerateNotesViaCloudAsync(string sessionId, CancellationToken ct = default) =>
@@ -239,29 +381,17 @@ public sealed class AppModel
     private void Load()
     {
         var watch = System.Diagnostics.Stopwatch.StartNew();
-        var rec = new Recognizer(Models) { Fix = text => Settings.GlossaryOn ? Glossary.FixWithDetails(text) : (text, []) };
+        var rec = new Recognizer(Models, language: Settings.SpeechLanguage) { Fix = text => Settings.GlossaryOn ? Glossary.FixWithDetails(text) : (text, []) };
         var listen = new ListenEngine(rec, Models);
-        // Voiceprints load on first use; without the model, lines just stay 对方.
-        Voiceprints? prints = null;
-        var printsFailed = false;
-        Voiceprints? Prints()
-        {
-            if (prints != null || printsFailed) return prints;
-            try { prints = new Voiceprints(Models); }
-            catch (Exception e)
-            {
-                printsFailed = true;
-                Log.Debug($"voiceprint model failed to load: {e.Message}");
-            }
-            return prints;
-        }
+        // Voiceprints load on first use and are shared with offline media imports.
+        Voiceprints? Prints() => GetVoiceprints();
         var tagger = new SpeakerTagger(Prints);
         // A long stretch holding two people (no pause between them) is cut where the voice changes.
-        listen.Turns = (samples, heard) =>
+        listen.TurnsWithPrints = (samples, heard) =>
         {
-            if (!Settings.SpeakerVoices || Prints() is not { } p) return [];
+            if (!Settings.SpeakerVoices || Prints() is not { } p) return new TurnFinder.TurnResult([], []);
             var finder = new TurnFinder(p.Embed, tagger.Nearest);
-            return finder.Points(samples, heard.SentenceEnds());
+            return finder.Find(samples, heard.SentenceEnds());
         };
         var meeting = new MeetingController(Settings, Store, Translator, Notes, listen, SystemLanguages,
             tagger, new SpeakerNamer(Ai, Store));
@@ -555,6 +685,7 @@ public sealed class AppModel
         noticeTimer?.Dispose();
         Imports.CancelAll();
         foreach (var id in notesRuns.Keys.ToArray()) CancelNotes(id);
+        foreach (var id in polishRuns.Keys.ToArray()) CancelPolish(id);
         if (IsListening) Meeting!.Stop();
         Store.Flush();
     }

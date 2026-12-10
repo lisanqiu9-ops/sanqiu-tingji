@@ -22,6 +22,10 @@ public sealed class AppSettings
 
     /// "auto" follows the system languages; otherwise a target code ("zh-CN", "en"…).
     public string Target { get; set; } = "auto";
+    /// SenseVoice speech recognition language hint: "zh" (Chinese/CN+EN priority, default — avoids
+    /// misclassifying short Chinese lines as Korean/Japanese and decodes faster while preserving English),
+    /// "auto" (multilingual auto), "en", "yue", etc.
+    public string SpeechLanguage { get; set; } = "zh";
     public DisplayMode Display { get; set; } = DisplayMode.Notes;
     /// Interface only; subtitle and notes languages keep their own settings.
     public string UiLanguage { get; set; } = "auto";

@@ -102,10 +102,19 @@ public static class MeetingRedo
             var end = l.End!.Value;
             var clip = Slice(start, end);
             IReadOnlyList<int> cuts = [];
-            if (clip.Length >= 2 * TurnFinder.MinSentence * Rate && voices.Known >= 2)
+            IReadOnlyList<float[]?> piecePrints = [];
+            Recognized? whole = null;
+            // Short single-sentence clips (< 2.5 s with no internal sentence break) cannot be split by TurnFinder.
+            var hasMultiSentence = CountSentenceEnds(l.Src) >= 2;
+            if (voices.Known >= 2 && (clip.Length >= TurnFinder.MinPart * Rate || (hasMultiSentence && clip.Length >= 2 * TurnFinder.MinSentence * Rate)))
             {
-                var whole = recognize(clip);
-                if (MeetingTranscript.Allows(whole)) cuts = finder.Points(clip, whole.SentenceEnds());
+                whole = recognize(clip);
+                if (MeetingTranscript.Allows(whole))
+                {
+                    var found = finder.Find(clip, whole.SentenceEnds());
+                    cuts = found.Cuts;
+                    piecePrints = found.PiecePrints;
+                }
             }
             if (cuts.Count == 0)
             {
@@ -115,16 +124,18 @@ public static class MeetingRedo
             var edges = new List<int> { 0 };
             edges.AddRange(cuts);
             edges.Add(clip.Length);
+            var splitRecognized = whole?.TrySplitAtSentenceBoundaries(cuts.Select(c => c / (double)Rate).ToList());
             var list = new List<(double, double, string, string, int?)>();
             for (var k = 0; k + 1 < edges.Count; k++)
             {
                 var piece = clip[edges[k]..edges[k + 1]];
-                var r = recognize(piece);
+                var r = splitRecognized != null ? splitRecognized[k] : recognize(piece);
                 // A partial split changes what the speaker is quoted as saying. Keep the accepted
                 // live line intact unless the entire replacement is admissible.
                 if (!MeetingTranscript.Allows(r)) { list.Clear(); break; }
                 var text = r.Text.Trim();
-                list.Add((start + edges[k] / (double)Rate, start + edges[k + 1] / (double)Rate, text, r.Lang, Who(embed(piece))));
+                var vp = k < piecePrints.Count && piecePrints[k] != null ? piecePrints[k] : embed(piece);
+                list.Add((start + edges[k] / (double)Rate, start + edges[k + 1] / (double)Rate, text, r.Lang, Who(vp)));
             }
             parts[l.Id] = list.Count > 0 ? list : [(start, end, l.Src, l.SrcLang, Who(prints[l.Id]))];
         }
@@ -163,5 +174,14 @@ public static class MeetingRedo
             if (ps.Count > 1 || ps[0].Voice != l.Voice) plan[l.Id] = ps;
         }
         return new Plan(plan, relabelled, split);
+    }
+
+    private static int CountSentenceEnds(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return 0;
+        var count = 0;
+        foreach (var ch in text)
+            if (ch is '。' or '？' or '！' or '?' or '!' or '.') count++;
+        return count;
     }
 }

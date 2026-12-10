@@ -18,6 +18,7 @@ public sealed class LineVM : INotifyPropertyChanged
     public bool IsUserNote { get; }
     public int UserNoteNumber { get; private set; }
     private string src = "";
+    private string? rawSrc;
     private string? dst;
     private string who = L.T("发言人");
     private Brush whoBrush = Theme.Grey2;
@@ -38,6 +39,20 @@ public sealed class LineVM : INotifyPropertyChanged
     public bool HasName { get; private set; }
 
     public string Src { get => src; set => Set(ref src, value); }
+    public string? RawSrc
+    {
+        get => rawSrc;
+        private set
+        {
+            if (EqualityComparer<string?>.Default.Equals(rawSrc, value)) return;
+            rawSrc = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(PolishedVisibility));
+            OnPropertyChanged(nameof(PolishedTooltip));
+        }
+    }
+    public Visibility PolishedVisibility => string.IsNullOrEmpty(rawSrc) ? Visibility.Collapsed : Visibility.Visible;
+    public string PolishedTooltip => string.IsNullOrEmpty(rawSrc) ? "" : L.F("AI 上下文精校 · 原识别文本：{0}", rawSrc);
     private IReadOnlyList<LineFix>? fixes;
     /// Words the glossary corrected in Src.
     public IReadOnlyList<LineFix>? Fixes { get => fixes; set => Set(ref fixes, value); }
@@ -129,6 +144,7 @@ public sealed class LineVM : INotifyPropertyChanged
     public void Update(TranscriptLine l, string label, int? number, bool showDst = true, bool hasName = false, string? shownDst = null, int? colorNumber = null)
     {
         Src = l.Src;
+        RawSrc = l.RawSrc;
         if (!SameFixes(fixes, l.Fixes)) Fixes = l.Fixes?.ToList();
         Dst = showDst ? shownDst ?? l.Dst : null;
         // Speaker names and transcript text are user content. Only generated labels follow the UI.

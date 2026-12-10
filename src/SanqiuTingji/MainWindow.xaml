@@ -607,44 +607,75 @@
 
                                 <!-- Transcript Card (Virtualized for 6000+ lines at 60fps, NO per-row shadows/animations) -->
                                 <Border x:Name="LinesScroll" Style="{StaticResource PanelFlat}" Padding="0" Margin="0" Visibility="Collapsed">
-                                    <ItemsControl x:Name="LinesList" VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Standard"
-                                                  VirtualizingPanel.ScrollUnit="Pixel" ScrollViewer.CanContentScroll="True">
-                                        <ItemsControl.Template>
-                                            <ControlTemplate TargetType="ItemsControl">
-                                                <ScrollViewer VerticalScrollBarVisibility="Auto" CanContentScroll="True" Focusable="False" Padding="0,18">
-                                                    <ItemsPresenter/>
-                                                </ScrollViewer>
-                                            </ControlTemplate>
-                                        </ItemsControl.Template>
-                                        <ItemsControl.ItemsPanel>
-                                            <ItemsPanelTemplate>
-                                                <VirtualizingStackPanel/>
-                                            </ItemsPanelTemplate>
-                                        </ItemsControl.ItemsPanel>
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate>
-                                                <StackPanel Margin="22,0,22,14">
-                                                    <Grid>
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="96"/>
-                                                            <ColumnDefinition Width="*"/>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                        </Grid.ColumnDefinitions>
-                                                        <StackPanel>
-                                                            <TextBlock Text="{Binding Who}" Foreground="{Binding WhoBrush}" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                                                            <TextBlock Text="{Binding Time}" Foreground="{StaticResource Faint}" FontSize="11" Margin="0,2,0,0"
-                                                                       Cursor="Hand" ToolTip="点击跳转到此处播放原声" MouseLeftButtonUp="TranscriptTime_Click"/>
-                                                        </StackPanel>
-                                                        <StackPanel Grid.Column="1">
-                                                            <local:SelectableText Text="{Binding Src}" Marks="{Binding Fixes}" FontSize="14"
-                                                                                  ContextMenuOpening="Src_ContextMenuOpening" Loaded="LineBox_Loaded"/>
-                                                            <local:SelectableText Text="{Binding Dst}" Visibility="{Binding DstVisibility}" Foreground="{StaticResource Muted}" FontSize="13" Margin="0,3,0,0"
-                                                                                  Loaded="LineBox_Loaded"/>
-                                                        </StackPanel>
-                                                        <Button Grid.Column="2" Content="✎" Style="{StaticResource GhostBtn}" FontSize="12" Foreground="{StaticResource Faint}"
-                                                                Padding="6,2" VerticalAlignment="Top" Margin="8,-2,0,0"
-                                                                ToolTip="原地纠偏并加入词库" Click="LineInlineEdit_Click"/>
-                                                    </Grid>
+                                    <DockPanel>
+                                        <!-- Compact contextual AI transcript polishing bar -->
+                                        <Border x:Name="TranscriptActionBar" DockPanel.Dock="Top"
+                                                Background="#66F4F7FC" BorderBrush="#1416284C" BorderThickness="0,0,0,1"
+                                                Padding="18,8,14,8" CornerRadius="16,16,0,0">
+                                            <DockPanel LastChildFill="True">
+                                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                                                    <Button x:Name="RestorePolishBtn" Content="{local:Loc Key='还原原文'}" Style="{StaticResource GhostBtn}"
+                                                            FontSize="11.5" Padding="9,4" Margin="0,0,6,0" Visibility="Collapsed" Click="RestorePolish_Click"
+                                                            ToolTip="将 AI 精校修改过的句子全部还原为原始语音识别文本"/>
+                                                    <Button x:Name="CancelPolishBtn" Content="{local:Loc Key='取消'}" Style="{StaticResource GhostBtn}"
+                                                            FontSize="11.5" Padding="9,4" Margin="0,0,6,0" Visibility="Collapsed" Click="CancelPolish_Click"/>
+                                                    <Button x:Name="PolishTranscriptBtn" Content="{local:Loc Key='AI 精校'}" Style="{StaticResource SoftPrimaryBtn}"
+                                                            FontSize="11.5" Padding="11,4.5" Click="PolishTranscript_Click"
+                                                            ToolTip="仅发送文本给已配置的本地 CLI 或云端大模型，结合词库、手记与上下文修正同音错字和术语（保留原识别文本可一键还原）"/>
+                                                </StackPanel>
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <TextBlock x:Name="TranscriptPolishStatus" FontSize="12" Foreground="{StaticResource Muted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                                    <Border x:Name="TranscriptPolishedBadge" Visibility="Collapsed" Margin="8,0,0,0"
+                                                            Background="#18007AFF" BorderBrush="#33007AFF" BorderThickness="1" CornerRadius="7" Padding="7,1.5" VerticalAlignment="Center">
+                                                        <TextBlock x:Name="TranscriptPolishedBadgeText" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Primary}"/>
+                                                    </Border>
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </Border>
+                                        <ItemsControl x:Name="LinesList" VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Standard"
+                                                      VirtualizingPanel.ScrollUnit="Pixel" ScrollViewer.CanContentScroll="True">
+                                            <ItemsControl.Template>
+                                                <ControlTemplate TargetType="ItemsControl">
+                                                    <ScrollViewer VerticalScrollBarVisibility="Auto" CanContentScroll="True" Focusable="False" Padding="0,16">
+                                                        <ItemsPresenter/>
+                                                    </ScrollViewer>
+                                                </ControlTemplate>
+                                            </ItemsControl.Template>
+                                            <ItemsControl.ItemsPanel>
+                                                <ItemsPanelTemplate>
+                                                    <VirtualizingStackPanel/>
+                                                </ItemsPanelTemplate>
+                                            </ItemsControl.ItemsPanel>
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel Margin="22,0,22,14">
+                                                        <Grid>
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="96"/>
+                                                                <ColumnDefinition Width="*"/>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <StackPanel>
+                                                                <TextBlock Text="{Binding Who}" Foreground="{Binding WhoBrush}" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                                                <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
+                                                                    <TextBlock Text="{Binding Time}" Foreground="{StaticResource Faint}" FontSize="11"
+                                                                               Cursor="Hand" ToolTip="点击跳转到此处播放原声" MouseLeftButtonUp="TranscriptTime_Click"/>
+                                                                    <Border Visibility="{Binding PolishedVisibility}" Margin="5,0,0,0" Padding="4,0.5" CornerRadius="4"
+                                                                            Background="#16007AFF" ToolTip="{Binding PolishedTooltip}" VerticalAlignment="Center">
+                                                                        <TextBlock Text="{local:Loc Key='精校'}" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Primary}"/>
+                                                                    </Border>
+                                                                </StackPanel>
+                                                            </StackPanel>
+                                                            <StackPanel Grid.Column="1">
+                                                                <local:SelectableText Text="{Binding Src}" Marks="{Binding Fixes}" FontSize="14"
+                                                                                      ContextMenuOpening="Src_ContextMenuOpening" Loaded="LineBox_Loaded"/>
+                                                                <local:SelectableText Text="{Binding Dst}" Visibility="{Binding DstVisibility}" Foreground="{StaticResource Muted}" FontSize="13" Margin="0,3,0,0"
+                                                                                      Loaded="LineBox_Loaded"/>
+                                                            </StackPanel>
+                                                            <Button Grid.Column="2" Content="✎" Style="{StaticResource GhostBtn}" FontSize="12" Foreground="{StaticResource Faint}"
+                                                                    Padding="6,2" VerticalAlignment="Top" Margin="8,-2,0,0"
+                                                                    ToolTip="原地纠偏并加入词库" Click="LineInlineEdit_Click"/>
+                                                        </Grid>
 
                                                     <!-- Way A: Compact In-Place Transcript Correction Strip (NO modal!) -->
                                                     <Border Visibility="{Binding EditVisibility}" Margin="96,8,0,2" Padding="12,9"
@@ -678,6 +709,7 @@
                                             </DataTemplate>
                                         </ItemsControl.ItemTemplate>
                                     </ItemsControl>
+                                    </DockPanel>
                                 </Border>
 
                                 <!-- User Notes ("我的手记") Pane -->

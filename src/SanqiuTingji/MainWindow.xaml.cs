@@ -96,6 +96,7 @@ public partial class MainWindow : Window
         PropertyChangedEventManager.AddHandler(L.Instance, LanguageChanged, "Item[]");
         model.Store.Changed += QueueStoreRefresh;
         model.NotesChanged += RefreshNotesControls;
+        model.PolishChanged += RefreshPolishControls;
         // 加入词库 buttons in the notes show what the glossary knows.
         model.Glossary.Changed += () => Dispatcher.BeginInvoke(() => { glossaryRevision++; RefreshSelectedDetails(); });
         Refresh();
@@ -327,6 +328,7 @@ public partial class MainWindow : Window
         var isBusy = model.NotesRunFor(id) != null || model.Notes.GeneratingId == id;
         RenderVersionChrome(s, versionState, viewingVer, activeVer, isPreview, isBusy);
         RefreshNotesControls();
+        RefreshPolishControls();
         var hasContent = s.HasContent;
         ExportBtn.Visibility = hasContent ? Visibility.Visible : Visibility.Collapsed;
         NotesTools.Visibility = hasContent ? Visibility.Visible : Visibility.Collapsed;

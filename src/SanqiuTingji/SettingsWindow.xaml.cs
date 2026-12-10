@@ -1,4 +1,5 @@
 using SanqiuTingji.Localization;
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -51,6 +52,7 @@ public partial class SettingsWindow : Window
         RenderFrom();
 
         Fill(PresetBox, ProviderPreset.All.Select(p => (p.Id, L.T(p.Name))).ToArray(), "");
+        FillSpeechLanguages();
         FillTemplates();
         FillMics();
 
@@ -101,6 +103,15 @@ public partial class SettingsWindow : Window
     private void FillUiLanguages() => Fill(UiLanguageBox,
         [("auto", L.T("跟随系统")), ("zh-CN", "简体中文"), ("en", "English")], model.Settings.UiLanguage);
 
+    private void FillSpeechLanguages() => Fill(SpeechLanguageBox,
+        [
+            ("zh", L.T("中文 / 中英混合优先（推荐）")),
+            ("auto", L.T("多语种自动（中 / 英 / 粤 / 日 / 韩）")),
+            ("en", L.T("英语优先")),
+            ("yue", L.T("粤语优先")),
+        ],
+        SanqiuTingji.Speech.Recognizer.NormalizeLanguage(model.Settings.SpeechLanguage));
+
     private void UiLanguage_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (loading) return;
@@ -114,6 +125,7 @@ public partial class SettingsWindow : Window
         var wasLoading = loading;
         loading = true;
         FillUiLanguages();
+        FillSpeechLanguages();
         Fill(SilenceBox, [("Prompt", L.T("先提醒再结束")), ("End", L.T("直接结束")), ("Off", L.T("不处理"))], model.Settings.SilenceEnd.ToString());
         Fill(SilenceMinBox, new[] { 5, 10, 15, 30 }.Select(m => (m.ToString(), L.F("{0} 分钟", m))).ToArray(), model.Settings.SilenceMinutes.ToString());
         FillMics();
@@ -138,6 +150,9 @@ public partial class SettingsWindow : Window
         s.HideFromCaptures = Capturable.IsChecked == true;
         if (TagOf(TemplateDefaultBox) is { Length: > 0 } tid) s.DefaultTemplateId = tid;
         s.ListenMicId = TagOf(ListenMicBox) is { Length: > 0 } room ? room : null;
+        var nextSpeechLang = SanqiuTingji.Speech.Recognizer.NormalizeLanguage(TagOf(SpeechLanguageBox));
+        var speechLangChanged = !string.Equals(s.SpeechLanguage, nextSpeechLang, StringComparison.OrdinalIgnoreCase);
+        s.SpeechLanguage = nextSpeechLang;
         s.FollowMeetingApps = FollowApps.IsChecked == true;
         s.SkipDropImportConfirm = DropImportConfirmOn.IsChecked != true;
         s.AutoCliNotesOnEnd = AutoCliEndOn.IsChecked == true;
@@ -152,6 +167,7 @@ public partial class SettingsWindow : Window
             Native.SetLaunchAtLogin(s.LaunchAtLogin);
         }
         model.SaveSettings();
+        if (speechLangChanged) model.UpdateSpeechLanguage();
         if (autoUpdateChanged) ((App)Application.Current).SyncAutoUpdateChecks();
         if (oldCapturable != s.HideFromCaptures) ((App)Application.Current).SwitchDisplay();
     }
@@ -638,6 +654,7 @@ public partial class SettingsWindow : Window
         EngineStatusDot.Fill = ready ? Theme.OnAir : Theme.Warn;
         EngineStatusTitle.Text = ready ? "本地引擎就绪 · 离线可用" : "识别模型未下载";
         UiText.Set(ModelState, "Text", () => ready ? "中文 / 英文离线识别与发言人声纹区分已就绪" : L.T("识别模型未下载，首次收听前会自动下载"));
+        ImportModelsBtn.Visibility = ready ? Visibility.Collapsed : Visibility.Visible;
         var (count, bytes) = MeetingAudioStore.StorageStats(model.Store);
         AudioSizeBadgeText.Text = count > 0 ? $"录音 {MeetingAudioStore.FormatSize(bytes)}" : "暂无录音";
         AudioStorageText.Text = count > 0
@@ -659,6 +676,50 @@ public partial class SettingsWindow : Window
     }
 
     private void OpenData_Click(object sender, RoutedEventArgs e) => Native.Open(Paths.Roaming);
+
+    private void OpenModels_Click(object sender, RoutedEventArgs e)
+    {
+        Directory.CreateDirectory(model.Models.Root);
+        Native.Open(model.Models.Root);
+    }
+
+    private async void ImportModels_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFolderDialog
+        {
+            Title = L.T("选择包含模型文件的文件夹（如 models 目录）"),
+            Multiselect = false,
+        };
+        if (dialog.ShowDialog(this) != true || string.IsNullOrWhiteSpace(dialog.FolderName)) return;
+
+        ImportModelsBtn.IsEnabled = false;
+        try
+        {
+            var res = await model.Models.TryImportFromAsync(dialog.FolderName);
+            if (model.Models.Ready)
+            {
+                await model.EnsureEngines();
+                model.Say(L.T("✓ 本地模型已导入并就绪"));
+            }
+            else if (res.Imported > 0)
+            {
+                model.Say(L.F("已导入 {0} 个模型文件，仍缺少 {1} 个", res.Imported, res.Missing));
+            }
+            else
+            {
+                model.Say(L.T("所选文件夹中未找到可校验通过的模型文件，请选择包含 .onnx 的 models 文件夹。"));
+            }
+        }
+        catch (Exception ex)
+        {
+            model.Say(L.T("导入本地模型失败：") + ex.Message);
+        }
+        finally
+        {
+            ImportModelsBtn.IsEnabled = true;
+            RenderModels();
+        }
+    }
 
     private void OpenLog_Click(object sender, RoutedEventArgs e) => Native.Open(Paths.DebugLog);
 

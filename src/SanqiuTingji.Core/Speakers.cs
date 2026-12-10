@@ -262,9 +262,31 @@ public sealed class TurnFinder(Func<float[], float[]?> embed, Func<float[], floa
 
     private const int Rate = Recognizer.SampleRate;
 
+    /// Sample offsets where another person starts talking, along with any precomputed voiceprint
+    /// for each resulting piece so the caller can label voices without re-running CAM++.
+    public sealed record TurnResult(List<int> Cuts, List<float[]?> PiecePrints);
+
+    /// Similarity threshold for the 2-3 anchor probes inside a stretch: one CAM++ voice across
+    /// 1.5 s windows typically scores 0.65-0.88, while a speaker change drops below ~0.35.
+    public const float AnchorConsistent = 0.62f;
+
     /// Sample offsets where another person starts talking. `sentenceEnds`: seconds into the clip.
-    public List<int> Points(float[] samples, IReadOnlyList<double> sentenceEnds)
+    public List<int> Points(float[] samples, IReadOnlyList<double> sentenceEnds) =>
+        Find(samples, sentenceEnds).Cuts;
+
+    /// Finds speaker-change offsets and returns reusable per-piece voiceprints (null when not computed).
+    public TurnResult Find(float[] samples, IReadOnlyList<double> sentenceEnds)
     {
+        var cache = new Dictionary<(int Start, int Length), float[]?>();
+        float[]? EmbedSlice(int start, int length)
+        {
+            var key = (start, length);
+            if (cache.TryGetValue(key, out var hit)) return hit;
+            var v = embed(samples[start..(start + length)]);
+            cache[key] = v;
+            return v;
+        }
+
         // 1–2: sentence by sentence.
         var edges = new List<int> { 0 };
         foreach (var e in sentenceEnds)
@@ -280,7 +302,7 @@ public sealed class TurnFinder(Func<float[], float[]?> embed, Func<float[], floa
             var voices = new int?[edges.Count - 1];
             for (var i = 0; i + 1 < edges.Count; i++)
             {
-                prints[i] = embed(samples[edges[i]..edges[i + 1]]);
+                prints[i] = EmbedSlice(edges[i], edges[i + 1] - edges[i]);
                 voices[i] = prints[i] is { } p ? nearest(p, SentenceSim, SentenceMargin) : null;
             }
             for (var i = 0; i + 1 < prints.Length; i++)
@@ -292,19 +314,29 @@ public sealed class TurnFinder(Func<float[], float[]?> embed, Func<float[], floa
                 if (change) cuts.Add(edges[i + 1]);
             }
         }
-        // 3: inside each part, where the known voice changes (or, before any voice is known, where
-        // neighbouring windows stop sounding alike). A reply often follows with no pause and no
-        // punctuation between, so this finds what the sentence ends miss.
+
+        // 3: inside each part, check 2–3 anchor windows (start / [middle] / end) first.
+        // For single-speaker stretches (the common case), this avoids running 6–18 sliding-window
+        // CAM++ inferences and reuses the averaged anchor voiceprint directly for speaker tagging.
         var bounds = new List<int> { 0 };
         bounds.AddRange(cuts);
         bounds.Add(samples.Length);
         var all = new List<int>(cuts);
         var ends = sentenceEnds.Select(e => (int)(e * Rate)).ToList();
+        var probePrints = new Dictionary<(int From, int To), float[]?>();
+
         for (var i = 0; i + 1 < bounds.Count; i++)
         {
             int from = bounds[i], to = bounds[i + 1];
             if (to - from < MinPart * Rate) continue;
-            var inner = ByVoices(samples, from, to);
+
+            if (TryConfirmSingleSpeaker(from, to, EmbedSlice, out var avgPrint))
+            {
+                probePrints[(from, to)] = avgPrint;
+                continue;
+            }
+
+            var inner = ByVoices(from, to, EmbedSlice);
             if (inner == null)
             {
                 if (to - from < TurnSplitter.MinLine * Rate) continue;
@@ -320,18 +352,119 @@ public sealed class TurnFinder(Func<float[], float[]?> embed, Func<float[], floa
         }
         all = all.Distinct().ToList();
         all.Sort();
-        return all;
+
+        // Collect reusable voiceprints for every resulting piece.
+        var finalEdges = new List<int>(all.Count + 2) { 0 };
+        finalEdges.AddRange(all);
+        finalEdges.Add(samples.Length);
+        var piecePrints = new List<float[]?>(finalEdges.Count - 1);
+        for (var i = 0; i + 1 < finalEdges.Count; i++)
+        {
+            int from = finalEdges[i], to = finalEdges[i + 1];
+            if (cache.TryGetValue((from, to - from), out var exact) && exact != null)
+                piecePrints.Add(exact);
+            else if (probePrints.TryGetValue((from, to), out var probed) && probed != null)
+                piecePrints.Add(probed);
+            else
+                piecePrints.Add(null);
+        }
+        return new TurnResult(all, piecePrints);
+    }
+
+    /// Fast single-speaker confirmation for stretches < 5 s: when the whole clip's voiceprint
+    /// already strongly matches one known voice (not diluted by a second speaker), 1 embed suffices.
+    public const float WholeConfirmSim = 0.68f;
+    public const float WholeConfirmMargin = 0.15f;
+    public const double WholeConfirmMaxSeconds = 5.0;
+
+    private bool TryConfirmSingleSpeaker(int from, int to, Func<int, int, float[]?> embedSlice, out float[]? averaged)
+    {
+        averaged = null;
+        int w = (int)(Window * Rate);
+        int len = to - from;
+        if (len < w) return false;
+
+        // For short stretches (< 5 s), try one whole-stretch embed first: if it confidently matches
+        // a known voice, a second speaker could not have diluted it — reuse this single embed for tagging.
+        if (len < (int)(WholeConfirmMaxSeconds * Rate))
+        {
+            var whole = embedSlice(from, len);
+            if (whole != null && nearest(whole, WholeConfirmSim, WholeConfirmMargin) is not null)
+            {
+                averaged = whole;
+                return true;
+            }
+        }
+
+        var starts = len >= (int)(6.0 * Rate)
+            ? new[] { from, from + (len - w) / 2, to - w }
+            : new[] { from, to - w };
+
+        var prints = new float[starts.Length][];
+        var voices = new int?[starts.Length];
+        for (var i = 0; i < starts.Length; i++)
+        {
+            var p = embedSlice(starts[i], w);
+            if (p == null) return false;
+            prints[i] = p;
+            voices[i] = nearest(p, WindowSim, WindowMargin);
+        }
+
+        // If any two anchors match different known voices, a turn occurred: run the full scan.
+        int? firstKnown = null;
+        var allMatchSameKnown = true;
+        foreach (var v in voices)
+        {
+            if (v is { } id)
+            {
+                firstKnown ??= id;
+                if (id != firstKnown) return false;
+            }
+            else
+            {
+                allMatchSameKnown = false;
+            }
+        }
+
+        if (!allMatchSameKnown)
+        {
+            // Without full known-voice consensus, require every pair of anchors to stay highly similar.
+            for (var i = 0; i < prints.Length; i++)
+                for (var j = i + 1; j < prints.Length; j++)
+                    if (Dot(prints[i], prints[j]) < AnchorConsistent) return false;
+        }
+
+        averaged = AverageNormalized(prints);
+        return true;
+    }
+
+    private static float[]? AverageNormalized(float[][] prints)
+    {
+        if (prints.Length == 0) return null;
+        var dim = prints[0].Length;
+        var avg = new float[dim];
+        foreach (var p in prints)
+        {
+            if (p.Length != dim) return prints[0];
+            for (var k = 0; k < dim; k++) avg[k] += p[k];
+        }
+        double norm = 0;
+        for (var k = 0; k < dim; k++) norm += avg[k] * avg[k];
+        if (norm <= 0) return prints[0];
+        var inv = (float)(1.0 / Math.Sqrt(norm));
+        for (var k = 0; k < dim; k++) avg[k] *= inv;
+        return avg;
     }
 
     /// Windows matched to known voices; null when no window could be matched (no voices known yet).
-    private List<int>? ByVoices(float[] s, int from, int to)
+    private List<int>? ByVoices(int from, int to, Func<int, int, float[]?> embedSlice)
     {
         int w = (int)(Window * Rate), hop = (int)(Hop * Rate), hold = (int)(Hold * Rate);
         var runs = new List<(int Voice, int Start, int End)>();   // sample range each run covers
         var anyKnown = false;
         for (var st = from; st + w <= to; st += hop)
         {
-            if (embed(s[st..(st + w)]) is not { } p || nearest(p, WindowSim, WindowMargin) is not { } v) continue;
+            if (embedSlice(st, w) is not { } p || nearest(p, WindowSim, WindowMargin) is not { } v) continue;
             anyKnown = true;
             if (runs.Count > 0 && runs[^1].Voice == v) runs[^1] = (v, runs[^1].Start, st + w);
             else runs.Add((v, st, st + w));
@@ -398,16 +531,22 @@ public sealed class SpeakerTagger(Func<Voiceprints?> model)
     }
 
     /// The voice of a line; nil when unsure. It counts towards that voice.
-    public int? Voice(float[] samples)
+    public int? Voice(float[] samples) => Voice(samples, null);
+
+    /// Labels a line's voice, reusing a precomputed CAM++ voiceprint when available.
+    public int? Voice(float[] samples, float[]? precomputedVoiceprint)
     {
-        var m = model();
-        if (m == null) return null;
-        float[]? v;
-        try { v = m.Embed(samples); }
-        catch (Exception e)
+        float[]? v = precomputedVoiceprint;
+        if (v == null)
         {
-            Log.Debug($"voiceprint failed: {e.Message}");
-            return null;
+            var m = model();
+            if (m == null) return null;
+            try { v = m.Embed(samples); }
+            catch (Exception e)
+            {
+                Log.Debug($"voiceprint failed: {e.Message}");
+                return null;
+            }
         }
         if (v == null) return null;
         int? voice;

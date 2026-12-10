@@ -12,7 +12,7 @@ namespace SanqiuTingji.Speech;
 /// `Channel`: where it was heard (0: what the PC plays, 1: the microphone).
 /// `Fixes`: what the user's glossary corrected in it (shown underlined in the transcript).
 public sealed record HeardSegment(string Text, string Lang, double Start, double End, bool Cut, float[]? Samples = null,
-    bool NewSpeaker = false, int Channel = 0, IReadOnlyList<LineFix>? Fixes = null);
+    bool NewSpeaker = false, int Channel = 0, IReadOnlyList<LineFix>? Fixes = null, float[]? Voiceprint = null);
 
 /// Audio → Silero VAD → SenseVoice. A sentence ends at a pause (or after 12 s of unbroken speech);
 /// while someone is talking, the speech so far is decoded again every ~0.6 s for the live (partial)
@@ -37,6 +37,8 @@ public sealed class ListenEngine : IDisposable
     /// with no pause the VAD hands over both people at once.
     /// Gets the stretch and its recognition (with sentence ends).
     public Func<float[], Recognized, IReadOnlyList<int>>? Turns { get; set; }
+    /// Preferred turn finder hook that also returns reusable per-piece voiceprints (avoids running CAM++ twice).
+    public Func<float[], Recognized, TurnFinder.TurnResult>? TurnsWithPrints { get; set; }
     /// Seconds of audio processed since Start (the first channel's clock).
     public double FedSeconds => channels.Count == 0 ? 0 : Interlocked.Read(ref channels[0].Fed) / (double)Recognizer.SampleRate;
 
@@ -526,24 +528,47 @@ public sealed class ListenEngine : IDisposable
             return false;
         }
         IReadOnlyList<int> points = [];
-        if (Turns != null && samples.Length >= 2 * TurnFinder.MinSentence * rate)
+        IReadOnlyList<float[]?> piecePrints = [];
+        if ((TurnsWithPrints != null || Turns != null) && samples.Length >= 2 * TurnFinder.MinSentence * rate)
         {
-            try { points = Turns(samples, whole); }
+            try
+            {
+                if (TurnsWithPrints != null)
+                {
+                    var found = TurnsWithPrints(samples, whole);
+                    points = found.Cuts;
+                    piecePrints = found.PiecePrints;
+                }
+                else
+                {
+                    points = Turns!(samples, whole);
+                }
+            }
             catch (Exception e) { Log.Debug($"listen: turn split failed {e.Message}"); }
         }
         var edges = new List<int> { 0 };
         edges.AddRange(points);
         edges.Add(samples.Length);
+        List<Recognized>? splitRecognized = null;
+        if (points.Count > 0)
+        {
+            var splitSeconds = points.Select(p => p / (double)rate).ToList();
+            splitRecognized = whole.TrySplitAtSentenceBoundaries(splitSeconds, recognizer.Fix);
+        }
         var said = false;
         for (var k = 0; k + 1 < edges.Count; k++)
         {
             var piece = points.Count == 0 ? samples : samples[edges[k]..edges[k + 1]];
-            // One part: the whole decode serves; parts are decoded on their own.
-            var r = points.Count == 0 ? whole : recognizer.Recognize(piece);
+            // Reuse the initial decode when there is one piece or every turn cut aligns with a sentence boundary.
+            var r = points.Count == 0
+                ? whole
+                : splitRecognized != null
+                    ? splitRecognized[k]
+                    : recognizer.Recognize(piece);
             var text = DisplayText(r.Text);
             var last = k + 2 == edges.Count;
             Log.Debug($"listen: final [{c.Index}] {piece.Length / (double)rate:F1} s audio, {text.Length} chars, {r.Lang}" +
-                      (points.Count > 0 ? $", part {k + 1}/{edges.Count - 1} (speaker changed)" : "") +
+                      (points.Count > 0 ? $", part {k + 1}/{edges.Count - 1} (speaker changed{(splitRecognized != null ? ", reused" : "")})" : "") +
                       $", {watch.ElapsedMilliseconds} ms{(cut && last ? " (cut)" : "")}");
             if (MeetingOriginalsOnly ? !MeetingTranscript.Allows(r) : !text.Any(char.IsLetter))
             {
@@ -558,8 +583,9 @@ public sealed class ListenEngine : IDisposable
                 continue;
             }
             said = true;
+            var cachedPrint = k < piecePrints.Count ? piecePrints[k] : null;
             Final?.Invoke(new HeardSegment(text, r.Lang, (start + edges[k]) / (double)rate, (start + edges[k + 1]) / (double)rate,
-                cut && last, piece, NewSpeaker: c.NewStretch || k > 0, Channel: c.Index, Fixes: LineFix.Kept(r.Fixes, text)));
+                cut && last, piece, NewSpeaker: c.NewStretch || k > 0, Channel: c.Index, Fixes: LineFix.Kept(r.Fixes, text), Voiceprint: cachedPrint));
             c.NewStretch = false;
         }
         return said;

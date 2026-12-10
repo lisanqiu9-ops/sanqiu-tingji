@@ -21,6 +21,9 @@ public sealed class TranscriptLine
     public double? End { get; set; }
     /// Words the user's glossary corrected in `Src` (not in Cicada's format; absent when none).
     public List<LineFix>? Fixes { get; set; }
+    /// Original speech-recognition text saved before AI contextual polishing (null when untouched; enables 1-click restore).
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RawSrc { get; set; }
 }
 
 /// A word the glossary corrected in a line: recognized as `From`, written `To`.

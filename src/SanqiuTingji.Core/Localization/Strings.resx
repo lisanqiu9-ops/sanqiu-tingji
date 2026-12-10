@@ -2374,4 +2374,63 @@
   <data name="正在取消…" xml:space="preserve"><value>正在取消…</value></data>
   <data name="生成中…" xml:space="preserve"><value>生成中…</value></data>
   <data name="重新生成" xml:space="preserve"><value>重新生成</value></data>
+  <data name="语音识别主模型" xml:space="preserve"><value>语音识别主模型</value></data>
+  <data name="语音词表" xml:space="preserve"><value>语音词表</value></data>
+  <data name="语音活动检测模型" xml:space="preserve"><value>语音活动检测模型</value></data>
+  <data name="发言人声纹模型" xml:space="preserve"><value>发言人声纹模型</value></data>
+  <data name="正在校验文件…" xml:space="preserve"><value>正在校验文件…</value></data>
+  <data name="校验不一致，正在重新获取该文件…" xml:space="preserve"><value>校验不一致，正在重新获取该文件…</value></data>
+  <data name="连接波动，正在断点续传…" xml:space="preserve"><value>连接波动，正在断点续传…</value></data>
+  <data name="线路超时，正在切换备用源…" xml:space="preserve"><value>线路超时，正在切换备用源…</value></data>
+  <data name="连接重试中，将自动断点续传…" xml:space="preserve"><value>连接重试中，将自动断点续传…</value></data>
+  <data name="导入本地模型…" xml:space="preserve"><value>导入本地模型…</value></data>
+  <data name="打开模型目录" xml:space="preserve"><value>打开模型目录</value></data>
+  <data name="已保留已下载部分，可点「重新下载」继续断点续传，或点「导入本地模型…」直接导入离线文件。" xml:space="preserve"><value>已保留已下载部分，可点「重新下载」继续断点续传，或点「导入本地模型…」直接导入离线文件。</value></data>
+  <data name="若当前网络较慢，也可从已下载模型的电脑复制 models 文件夹后点击「导入本地模型…」。" xml:space="preserve"><value>若当前网络较慢，也可从已下载模型的电脑复制 models 文件夹后点击「导入本地模型…」。</value></data>
+  <data name="支持断点续传；若网络较慢也可点击「导入本地模型…」离线导入。" xml:space="preserve"><value>支持断点续传；若网络较慢也可点击「导入本地模型…」离线导入。</value></data>
+  <data name="正在下载 {0}（{1}/{2}） · {3} / {4} MB · {5}" xml:space="preserve"><value>正在下载 {0}（{1}/{2}） · {3} / {4} MB · {5}</value></data>
+  <data name="正在下载 {0}（{1}/{2}） · {3} / {4} MB" xml:space="preserve"><value>正在下载 {0}（{1}/{2}） · {3} / {4} MB</value></data>
+  <data name="当前线路：{0}（支持自动断点续传）" xml:space="preserve"><value>当前线路：{0}（支持自动断点续传）</value></data>
+  <data name="选择包含模型文件的文件夹（如 models 目录）" xml:space="preserve"><value>选择包含模型文件的文件夹（如 models 目录）</value></data>
+  <data name="正在校验并导入本地模型…" xml:space="preserve"><value>正在校验并导入本地模型…</value></data>
+  <data name="已导入 {0} 个模型文件，仍缺少 {1} 个，请点「重新下载」补齐或继续导入其余文件。" xml:space="preserve"><value>已导入 {0} 个模型文件，仍缺少 {1} 个，请点「重新下载」补齐或继续导入其余文件。</value></data>
+  <data name="已导入 {0} 个模型文件，仍缺少 {1} 个" xml:space="preserve"><value>已导入 {0} 个模型文件，仍缺少 {1} 个</value></data>
+  <data name="所选文件夹中未找到可校验通过的模型文件，请选择包含 .onnx 的 models 文件夹。" xml:space="preserve"><value>所选文件夹中未找到可校验通过的模型文件，请选择包含 .onnx 的 models 文件夹。</value></data>
+  <data name="导入本地模型失败：" xml:space="preserve"><value>导入本地模型失败：</value></data>
+  <data name="✓ 本地模型已导入并就绪" xml:space="preserve"><value>✓ 本地模型已导入并就绪</value></data>
+  <data name="识别语言偏好" xml:space="preserve"><value>识别语言偏好</value></data>
+  <data name="默认「中文 / 中英混合优先」：中文与英文都能准确识别、解码更快，且不会把短句误判成日韩语导致漏句。" xml:space="preserve"><value>默认「中文 / 中英混合优先」：中文与英文都能准确识别、解码更快，且不会把短句误判成日韩语导致漏句。</value></data>
+  <data name="中文 / 中英混合优先（推荐）" xml:space="preserve"><value>中文 / 中英混合优先（推荐）</value></data>
+  <data name="多语种自动（中 / 英 / 粤 / 日 / 韩）" xml:space="preserve"><value>多语种自动（中 / 英 / 粤 / 日 / 韩）</value></data>
+  <data name="英语优先" xml:space="preserve"><value>英语优先</value></data>
+  <data name="粤语优先" xml:space="preserve"><value>粤语优先</value></data>
+  <data name="AI 精校" xml:space="preserve"><value>AI 精校</value></data>
+  <data name="重新精校" xml:space="preserve"><value>重新精校</value></data>
+  <data name="还原原文" xml:space="preserve"><value>还原原文</value></data>
+  <data name="精校" xml:space="preserve"><value>精校</value></data>
+  <data name="AI 上下文精校 · 原识别文本：{0}" xml:space="preserve"><value>AI 上下文精校 · 原识别文本：{0}</value></data>
+  <data name="正在取消云端 API 精校…" xml:space="preserve"><value>正在取消云端 API 精校…</value></data>
+  <data name="正在取消本地 CLI 精校…" xml:space="preserve"><value>正在取消本地 CLI 精校…</value></data>
+  <data name="本场会议正在精校逐字稿。" xml:space="preserve"><value>本场会议正在精校逐字稿。</value></data>
+  <data name="未找到该会议记录。" xml:space="preserve"><value>未找到该会议记录。</value></data>
+  <data name="正在上下文精校逐字稿…" xml:space="preserve"><value>正在上下文精校逐字稿…</value></data>
+  <data name="正在精校第 {0}/{1} 段逐字稿…" xml:space="preserve"><value>正在精校第 {0}/{1} 段逐字稿…</value></data>
+  <data name="逐字稿精校失败：{0}" xml:space="preserve"><value>逐字稿精校失败：{0}</value></data>
+  <data name="AI 返回的精校格式无法解析，请稍后重试。" xml:space="preserve"><value>AI 返回的精校格式无法解析，请稍后重试。</value></data>
+  <data name="精校完成：修正 {0} 句（其中 {1} 段跳过），可随时一键还原原文。" xml:space="preserve"><value>精校完成：修正 {0} 句（其中 {1} 段跳过），可随时一键还原原文。</value></data>
+  <data name="精校完成：共修正 {0} 句，原识别文本已保留。" xml:space="preserve"><value>精校完成：共修正 {0} 句，原识别文本已保留。</value></data>
+  <data name="精校完成：当前逐字稿未发现明显错字。" xml:space="preserve"><value>精校完成：当前逐字稿未发现明显错字。</value></data>
+  <data name="已取消逐字稿精校。" xml:space="preserve"><value>已取消逐字稿精校。</value></data>
+  <data name="已还原 {0} 句精校前的原始识别文本" xml:space="preserve"><value>已还原 {0} 句精校前的原始识别文本</value></data>
+  <data name="实时记录中 · 共 {0} 句（结束收听后可进行 AI 上下文精校）" xml:space="preserve"><value>实时记录中 · 共 {0} 句（结束收听后可进行 AI 上下文精校）</value></data>
+  <data name="共 {0} 句 · 悬停「精校」可查看原识别文本" xml:space="preserve"><value>共 {0} 句 · 悬停「精校」可查看原识别文本</value></data>
+  <data name="已精校 {0} 句" xml:space="preserve"><value>已精校 {0} 句</value></data>
+  <data name="请先结束收听，再对逐字稿进行 AI 精校。" xml:space="preserve"><value>请先结束收听，再对逐字稿进行 AI 精校。</value></data>
+  <data name="尚未配置云端大模型" xml:space="preserve"><value>尚未配置云端大模型</value></data>
+  <data name="AI 精校需要复用已配置的云端 API 或本地 CLI（仅发送逐字稿文本，音频永不离开电脑）。现在前往「设置 › AI 引擎」配置吗？" xml:space="preserve"><value>AI 精校需要复用已配置的云端 API 或本地 CLI（仅发送逐字稿文本，音频永不离开电脑）。现在前往「设置 › AI 引擎」配置吗？</value></data>
+  <data name="尚未配置本地 AI CLI" xml:space="preserve"><value>尚未配置本地 AI CLI</value></data>
+  <data name="当前为「本地 CLI 桥接」模式但尚未就绪。请前往「设置 › AI 引擎」点选本机 CLI 工具或切换至云端 API。" xml:space="preserve"><value>当前为「本地 CLI 桥接」模式但尚未就绪。请前往「设置 › AI 引擎」点选本机 CLI 工具或切换至云端 API。</value></data>
+  <data name="还原为原始语音识别文本？" xml:space="preserve"><value>还原为原始语音识别文本？</value></data>
+  <data name="将把本场会议中被 AI 精校过的 {0} 句逐字稿恢复为精校前的原识别文本。" xml:space="preserve"><value>将把本场会议中被 AI 精校过的 {0} 句逐字稿恢复为精校前的原识别文本。</value></data>
+  <data name="确认还原" xml:space="preserve"><value>确认还原</value></data>
 </root>

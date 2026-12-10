@@ -37,10 +37,13 @@
                     <TextBlock Style="{StaticResource Helper}" FontSize="13" Margin="0,8,0,0"
                                Text="{local:Loc Key='约 260 MB，只需下载一次。语音识别和发言人区分都在这台电脑上完成，会议声音不会上传。'}"/>
                     <ProgressBar x:Name="ModelProgress" Height="8" Margin="0,28,0,0" Foreground="#007AFF" Background="#1E007AFF" BorderThickness="0" Maximum="1"/>
-                    <DockPanel Margin="0,10,0,0">
-                        <Button x:Name="ModelBtn" DockPanel.Dock="Right" Content="{local:Loc Key='重新下载'}" Style="{StaticResource Btn}" Click="Model_Click"/>
-                        <TextBlock x:Name="ModelText" VerticalAlignment="Center" FontSize="13" Foreground="#646B80"/>
-                    </DockPanel>
+                    <TextBlock x:Name="ModelText" Margin="0,12,0,0" FontSize="13" Foreground="#4E5569" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="ModelSubText" Margin="0,4,0,0" FontSize="11.5" Foreground="#8890A4" TextWrapping="Wrap"/>
+                    <WrapPanel x:Name="ModelActionRow" Margin="0,14,0,0">
+                        <Button x:Name="ModelBtn" Content="{local:Loc Key='重新下载'}" Style="{StaticResource Btn}" Margin="0,0,8,0" Click="Model_Click"/>
+                        <Button x:Name="ImportModelBtn" Content="{local:Loc Key='导入本地模型…'}" Style="{StaticResource GhostBtn}" Margin="0,0,8,0" Click="ImportModel_Click"/>
+                        <Button x:Name="OpenModelDirBtn" Content="{local:Loc Key='打开模型目录'}" Style="{StaticResource GhostBtn}" Click="OpenModelDir_Click"/>
+                    </WrapPanel>
                 </StackPanel>
                 <!-- 2 -->
                 <StackPanel x:Name="Page1" Visibility="Collapsed">

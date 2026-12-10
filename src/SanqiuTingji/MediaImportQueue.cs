@@ -340,7 +340,8 @@ public sealed class MediaImportQueue
             });
 
             var session = await MediaImport.Recognize(
-                mediaPath, model.Recognizer!, model.Models, job.Options.DistinguishVoices, reporter, token).ConfigureAwait(false);
+                mediaPath, model.Recognizer!, model.Models, job.Options.DistinguishVoices, reporter, token,
+                sharedVoiceprints: job.Options.DistinguishVoices ? model.GetVoiceprints() : null).ConfigureAwait(false);
             if (title != null) session.Title = title;
             if (job.IsRemote)
             {

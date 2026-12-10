@@ -539,7 +539,7 @@ public sealed class MeetingController
         // Two voices never share a line: hear whose this is first (tens of milliseconds). A line with
         // hardly a letter (a breath, a click) gets no voiceprint.
         int? voice = settings.SpeakerVoices && speakers != null && seg.Samples != null && seg.Text.Count(char.IsLetter) >= 2
-            ? speakers.Voice(seg.Samples) : null;
+            ? speakers.Voice(seg.Samples, seg.Voiceprint) : null;
         // Seconds since the meeting started, from the audio clock (it started with the meeting).
         var t = seg.Start;
         string lineId;

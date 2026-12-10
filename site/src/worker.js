@@ -17,13 +17,17 @@ const MODEL_UPSTREAMS = {
   "sense-voice/model.int8.onnx": [
     "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx",
     "https://www.modelscope.cn/models/gomodels/sherpa/resolve/master/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/model.int8.onnx",
+    "https://www.modelscope.cn/models/pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue/resolve/master/model.int8.onnx",
   ],
   "sense-voice/tokens.txt": [
     "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt",
     "https://www.modelscope.cn/models/gomodels/sherpa/resolve/master/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tokens.txt",
+    "https://www.modelscope.cn/models/pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue/resolve/master/tokens.txt",
   ],
   "silero_vad.onnx": [
     "https://huggingface.co/csukuangfj/vad/resolve/main/silero_vad.onnx",
+    "https://www.modelscope.cn/models/manyeyes/silero-vad-onnx/resolve/master/silero_vad.onnx",
+    "https://www.modelscope.cn/models/pengzhendong/silero-vad/resolve/master/v4/silero_vad.onnx",
   ],
   "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx": [
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
@@ -104,19 +108,28 @@ async function proxyReleaseFile(request, candidateUrls, fileName, { ttlSeconds, 
 
   let lastResp = null;
   for (const targetUrl of candidateUrls) {
-    const upstream = await fetch(targetUrl, {
-      method: request.method === "HEAD" ? "HEAD" : "GET",
-      headers: forwardHeaders,
-      redirect: "follow",
-      cf: {
-        cacheEverything: true,
-        cacheTtlByStatus: {
-          "200-299": ttlSeconds,
-          "404": 30,
-          "500-599": 0,
+    let upstream;
+    try {
+      upstream = await fetchWithTimeout(
+        targetUrl,
+        {
+          method: request.method === "HEAD" ? "HEAD" : "GET",
+          headers: forwardHeaders,
+          redirect: "follow",
+          cf: {
+            cacheEverything: true,
+            cacheTtlByStatus: {
+              "200-299": ttlSeconds,
+              "404": 30,
+              "500-599": 0,
+            },
+          },
         },
-      },
-    });
+        15000
+      );
+    } catch (_) {
+      continue;
+    }
 
     if (upstream.ok || upstream.status === 206 || upstream.status === 304) {
       const outHeaders = new Headers();

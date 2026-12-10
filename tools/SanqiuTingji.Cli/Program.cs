@@ -22,23 +22,44 @@ switch (cmd)
 {
     case "models":
     {
-        var last = -1;
-        await models.Download(new Progress<(long Done, long Total)>(p =>
+        var lastKey = "";
+        await models.Download(new Progress<ModelStore.DownloadProgress>(p =>
         {
-            var pct = (int)(p.Done * 100 / p.Total);
-            if (pct != last) { last = pct; Console.Write($"\r{pct}%"); }
+            var pct = p.Total > 0 ? (int)(p.Done * 100 / p.Total) : 0;
+            var host = string.IsNullOrWhiteSpace(p.SourceHost) ? "" : $" [{p.SourceHost}]";
+            var note = string.IsNullOrWhiteSpace(p.Note) ? "" : $" ({p.Note})";
+            var key = $"{pct}|{p.FileIndex}|{host}|{note}";
+            if (key != lastKey)
+            {
+                lastKey = key;
+                Console.Write($"\r{pct,3}% ({p.FileIndex}/{p.FileCount}) {p.FileName}{host}{note}    ");
+            }
         }), CancellationToken.None);
         Console.WriteLine($"\nready: {models.Ready}");
         break;
     }
     case "transcribe":
     {
-        using var rec = new Recognizer(models) { Fix = GlossaryFix() };
+        var lang = args.Length > 2 ? args[2] : "auto";
+        using var rec = new Recognizer(models, language: lang) { Fix = GlossaryFix() };
         var samples = ReadAll(args[1]);
         var w = Stopwatch.StartNew();
         var r = rec.Recognize(samples);
-        Console.WriteLine($"[{r.Lang}] {r.Text}");
+        Console.WriteLine($"[{r.Lang} | hint={rec.Language}] {r.Text}");
         Console.WriteLine($"{samples.Length / 16000.0:F1} s audio decoded in {w.ElapsedMilliseconds} ms");
+        break;
+    }
+    case "import-bench":
+    {
+        var lang = args.Length > 2 ? args[2] : "auto";
+        var voicesOn = args.Length <= 3 || args[3] != "0";
+        using var rec = new Recognizer(models, language: lang) { Fix = GlossaryFix() };
+        var w = Stopwatch.StartNew();
+        var s = await MediaImport.Recognize(args[1], rec, models, voicesOn, (IProgress<MediaImportProgress>?)null, CancellationToken.None);
+        w.Stop();
+        Console.WriteLine($"import-bench: {s.Lines.Count} lines, voices={voicesOn}, lang={rec.Language}, elapsed={w.ElapsedMilliseconds} ms");
+        foreach (var l in s.Lines.Take(8))
+            Console.WriteLine($"  {TranscriptExport.Clock(l.T)} v={l.Voice?.ToString() ?? "-"} [{l.SrcLang}] {l.Src}");
         break;
     }
     case "listen":
@@ -61,7 +82,7 @@ switch (cmd)
         var tagger = new SpeakerTagger(() => prints);
         // As the app does; HUIYI_TURNS=0 leaves long stretches whole, for comparing.
         if (Environment.GetEnvironmentVariable("HUIYI_TURNS") != "0")
-            listen.Turns = (s, heard) => new TurnFinder(prints.Embed, tagger.Nearest).Points(s, heard.SentenceEnds());
+            listen.TurnsWithPrints = (s, heard) => new TurnFinder(prints.Embed, tagger.Nearest).Find(s, heard.SentenceEnds());
         var meeting = new MeetingController(settings, store, translator, notes, listen, () => sys, tagger);
         // HUIYI_AICHECK=1 (with HUIYI_GLOSSARY): the glossary's AI check on each line, as the app does
         // when 疑似认错时让 AI 核对 is on, with the app's AI service.

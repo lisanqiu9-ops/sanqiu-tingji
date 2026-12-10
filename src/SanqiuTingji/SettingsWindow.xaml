@@ -26,6 +26,12 @@
                                     <TextBlock Text="{local:Loc Key='用哪个麦克风'}" VerticalAlignment="Center"/>
                                 </DockPanel>
                                 <TextBlock x:Name="FromHelp" Style="{StaticResource Helper}" TextWrapping="Wrap"/>
+                                <DockPanel Style="{StaticResource Row}" Margin="0,10,0,0">
+                                    <ComboBox x:Name="SpeechLanguageBox" DockPanel.Dock="Right" MinWidth="220" MaxWidth="300" SelectionChanged="Changed"/>
+                                    <TextBlock Text="{local:Loc Key='识别语言偏好'}" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <TextBlock Style="{StaticResource Helper}" TextWrapping="Wrap"
+                                           Text="{local:Loc Key='默认「中文 / 中英混合优先」：中文与英文都能准确识别、解码更快，且不会把短句误判成日韩语导致漏句。'}"/>
                             </StackPanel>
                         </Border>
                         <Border Style="{StaticResource Panel}">
@@ -379,11 +385,13 @@
                                 <CheckBox x:Name="SaveAudioOn" Style="{StaticResource SwitchRow}" Content="保存会议原声录音（16kHz M4A 轻量压缩，支持原声回放与逐字稿联动）"
                                           Checked="Changed" Unchecked="Changed"/>
                                 <TextBlock x:Name="AudioStorageText" Style="{StaticResource Helper}" TextWrapping="Wrap"/>
-                                <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
-                                    <Button Content="{local:Loc Key='打开数据文件夹'}" Style="{StaticResource Btn}" Click="OpenData_Click" Margin="0,0,8,0"/>
-                                    <Button x:Name="CleanAudioBtn" Content="清理全部录音（保留纪要）" Style="{StaticResource DeleteBtn}" Click="CleanAllAudio_Click" Margin="0,0,8,0"/>
-                                    <Button Content="{local:Loc Key='查看运行日志'}" Style="{StaticResource GhostBtn}" Click="OpenLog_Click"/>
-                                </StackPanel>
+                                <WrapPanel Margin="0,10,0,0">
+                                    <Button Content="{local:Loc Key='打开数据文件夹'}" Style="{StaticResource Btn}" Click="OpenData_Click" Margin="0,0,8,6"/>
+                                    <Button Content="{local:Loc Key='打开模型目录'}" Style="{StaticResource Btn}" Click="OpenModels_Click" Margin="0,0,8,6"/>
+                                    <Button x:Name="ImportModelsBtn" Content="{local:Loc Key='导入本地模型…'}" Style="{StaticResource Btn}" Click="ImportModels_Click" Margin="0,0,8,6"/>
+                                    <Button x:Name="CleanAudioBtn" Content="清理全部录音（保留纪要）" Style="{StaticResource DeleteBtn}" Click="CleanAllAudio_Click" Margin="0,0,8,6"/>
+                                    <Button Content="{local:Loc Key='查看运行日志'}" Style="{StaticResource GhostBtn}" Click="OpenLog_Click" Margin="0,0,0,6"/>
+                                </WrapPanel>
                             </StackPanel>
                         </Border>
                         <Border Style="{StaticResource Panel}">
