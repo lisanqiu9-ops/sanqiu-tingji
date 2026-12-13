@@ -28,7 +28,7 @@ public sealed class NotesWorkshopWindow : Window
 
     public static NotesImportResult? ShowForResult(Window? owner, AppModel model, string sessionId)
     {
-        var snap = model.Store.Snapshot(sessionId);
+        var snap = model.Store.SnapshotForGeneration(sessionId);
         if (snap == null || !snap.HasContent)
         {
             Dialog.Confirm(owner, "暂无逐字稿或手记", "这场会议还没有语音逐字稿或手记，录完、导入音视频或写下几条手记后再生成纪要。", "确定");
@@ -295,7 +295,7 @@ public sealed class NotesWorkshopWindow : Window
         }
         inMergeMode = true;
         var ordered = Enumerable.Range(0, package.Chunks.Count).Select(i => partialReplies[i]).ToList();
-        promptBox.Text = NotesWorkshop.BuildMergePrompt(snapshot, ordered, template, model.Glossary);
+        promptBox.Text = NotesWorkshop.BuildMergePrompt(snapshot, ordered, template, model.Glossary, package: package);
         replyBox.Text = "";
         RebuildChunkBar();
         SetStatus("已生成最终合并提示词：点击「复制提示词」发送给大模型，再把最终合并结果粘回下方写入。");
@@ -341,7 +341,7 @@ public sealed class NotesWorkshopWindow : Window
         }
 
         var result = NotesWorkshop.ImportReply(model.Store, sessionId, raw, template,
-            keepExistingActive: true, customTemplates: model.MyTemplates.ToList());
+            keepExistingActive: true, customTemplates: model.MyTemplates.ToList(), package: package);
         if (!result.Success)
         {
             SetStatus(result.Message, warn: true);

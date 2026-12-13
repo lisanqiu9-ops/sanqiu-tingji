@@ -2427,10 +2427,92 @@ Choose another location, such as D:\Apps\SanqiuTingji.</value>
   <data name="已精校 {0} 句" xml:space="preserve"><value>{0} polished</value></data>
   <data name="请先结束收听，再对逐字稿进行 AI 精校。" xml:space="preserve"><value>Stop listening first before running AI polish.</value></data>
   <data name="尚未配置云端大模型" xml:space="preserve"><value>Cloud AI not configured</value></data>
-  <data name="AI 精校需要复用已配置的云端 API 或本地 CLI（仅发送逐字稿文本，音频永不离开电脑）。现在前往「设置 › AI 引擎」配置吗？" xml:space="preserve"><value>AI polishing uses your configured cloud API or local CLI (text only; audio never leaves this PC). Open Settings › AI Engine now?</value></data>
+  <data name="AI 精校会将逐字稿、标题、词库和已保存手记交给所选引擎，不发送音频。现在前往「设置 › AI 引擎」配置吗？" xml:space="preserve"><value>Polishing sends your transcript, title, glossary and saved memos to the selected engine, but no audio. Open Settings › AI Engine now?</value></data>
   <data name="尚未配置本地 AI CLI" xml:space="preserve"><value>Local AI CLI not configured</value></data>
   <data name="当前为「本地 CLI 桥接」模式但尚未就绪。请前往「设置 › AI 引擎」点选本机 CLI 工具或切换至云端 API。" xml:space="preserve"><value>Local CLI bridge is not ready. Open Settings › AI Engine to pick a CLI tool or switch to cloud API.</value></data>
   <data name="还原为原始语音识别文本？" xml:space="preserve"><value>Restore original ASR text?</value></data>
   <data name="将把本场会议中被 AI 精校过的 {0} 句逐字稿恢复为精校前的原识别文本。" xml:space="preserve"><value>This will revert {0} AI-polished line(s) back to the original speech recognition text.</value></data>
   <data name="确认还原" xml:space="preserve"><value>Restore</value></data>
+  <data name="开启实时面板和悬浮字幕的防共享保护" xml:space="preserve"><value>Exclude the live panel and floating subtitles from capture</value></data>
+  <data name="仅保护实时面板和悬浮字幕，不含主窗口。共享前请在会议软件中确认效果。" xml:space="preserve"><value>This does not cover the main window. Check the shared view in your meeting app first.</value></data>
+  <data name="防共享未生效" xml:space="preserve"><value>Protection failed</value></data>
+  <data name="共享状态未确认" xml:space="preserve"><value>Sharing uncertain</value></data>
+  <data name="已开启防共享" xml:space="preserve"><value>Protection on</value></data>
+  <data name="共享中可见" xml:space="preserve"><value>Visible in shares</value></data>
+  <data name="系统未确认共享设置，请先检查共享画面。" xml:space="preserve"><value>Windows did not confirm the setting. Check your shared view.</value></data>
+  <data name="已开启防共享，点击允许共享此窗口。" xml:space="preserve"><value>Capture protection is on. Click to allow sharing.</value></data>
+  <data name="共享时此窗口可见，点击开启防共享。" xml:space="preserve"><value>This window is visible when sharing. Click to turn on protection.</value></data>
+  <data name="设置仅本次生效，请检查磁盘空间或写入权限。" xml:space="preserve"><value>Settings could not be saved. Check disk space and write permissions.</value></data>
+  <data name="使用当前 API 推测发言人姓名" xml:space="preserve"><value>Suggest speaker names using the selected API</value></data>
+  <data name="开启后，听记会自动向当前服务发送最近最多 400 行逐字稿。关闭不影响本机发言人编号。" xml:space="preserve"><value>This automatically sends up to 400 recent transcript lines to the selected service. Speaker numbering always runs locally.</value></data>
+  <data name="关闭后，结束收听不会自动生成纪要。使用本地 CLI 时，是否联网由所选工具决定。" xml:space="preserve"><value>Turn off to skip automatic notes at meeting end. Local CLI tools may use the network depending on their configuration.</value></data>
+  <data name="保存并验证将启用云端 API。自动生成纪要和推测姓名需单独开启。跳过也能在本机转写和区分发言人。" xml:space="preserve"><value>Saving and verifying enables the cloud API. Automatic notes and name suggestions are separate options. Local transcription and speaker detection work without it.</value></data>
+  <data name="手记已更新" xml:space="preserve"><value>Memo updated</value></data>
+  <data name="已删除手记 {0}" xml:space="preserve"><value>Deleted memo {0}</value></data>
+  <data name="手记未保存，内容已保留。请检查磁盘空间或写入权限后重试。" xml:space="preserve"><value>Memo not saved. Your draft is still here. Check disk space and permissions, then retry.</value></data>
+  <data name="手记未删除，请检查磁盘空间或写入权限后重试。" xml:space="preserve"><value>Memo not deleted. Check disk space and permissions, then retry.</value></data>
+  <data name="会议记录未写入磁盘，正在自动重试。请检查磁盘空间或写入权限。" xml:space="preserve"><value>Meeting not saved. Retrying automatically. Check disk space and permissions.</value></data>
+  <data name="仍有会议记录未保存" xml:space="preserve"><value>Unsaved meeting changes</value></data>
+  <data name="现在退出将丢失尚未写入的内容。取消退出可继续自动重试。" xml:space="preserve"><value>Quitting now will discard unsaved changes. Cancel to keep retrying.</value></data>
+  <data name="仍然退出" xml:space="preserve"><value>Quit anyway</value></data>
+  <data name="更改从下次收听生效。关闭后，发言人复核可能临时使用录音，但不会保留用于回放。" xml:space="preserve"><value>Applies from the next meeting. When off, speaker review may use temporary audio but will not keep it for playback.</value></data>
+  <data name="原声暂未保存。请检查空间和权限，重启听记后会自动重试。" xml:space="preserve"><value>Audio not saved. Check disk space and permissions. Restart the app to retry automatically.</value></data>
+  <data name="原声录制异常，录音可能缺失或不完整。请检查磁盘空间或写入权限。" xml:space="preserve"><value>Audio may be missing or incomplete. Check disk space and write permissions.</value></data>
+  <data name="已恢复 {0} 场会议录音。" xml:space="preserve"><value>Recovered {0} recording(s).</value></data>
+  <data name="{0} 场录音仍待恢复。请检查空间和权限后重启听记。" xml:space="preserve"><value>{0} recording(s) still need recovery. Check disk space and permissions, then restart the app.</value></data>
+  <data name="原声录制异常" xml:space="preserve"><value>Audio error</value></data>
+  <data name="原声待恢复" xml:space="preserve"><value>Recovery pending</value></data>
+  <data name="无内容，未保存" xml:space="preserve"><value>Nothing to save</value></data>
+  <data name="记录待保存" xml:space="preserve"><value>Save pending</value></data>
+  <data name="正在保存原声" xml:space="preserve"><value>Saving audio</value></data>
+  <data name="原声已保存" xml:space="preserve"><value>Audio saved</value></data>
+  <data name="本场没有可保留的内容。" xml:space="preserve"><value>There was no content to save.</value></data>
+  <data name="本场没有转写内容，可在会议记录中回放原声。" xml:space="preserve"><value>No transcript. Play the audio from your meeting library.</value></data>
+  <data name="本场没有转写内容。" xml:space="preserve"><value>No transcript for this meeting.</value></data>
+  <data name="电脑里有人说话时，实时听记会一句句出现在这里。" xml:space="preserve"><value>Spoken words will appear here as they are transcribed.</value></data>
+  <data name="保存完成后即可回放。" xml:space="preserve"><value>Playback will be available once saving finishes.</value></data>
+  <data name="本场将保留原声" xml:space="preserve"><value>Audio retention is on</value></data>
+  <data name="结束收听并保存成功后即可回放。" xml:space="preserve"><value>Playback will be available after the meeting ends and audio is saved.</value></data>
+  <data name="本场未开启原声留存" xml:space="preserve"><value>Audio retention is off</value></data>
+  <data name="可在设置中开启，从下次收听生效。" xml:space="preserve"><value>Enable it in Settings for your next meeting.</value></data>
+  <data name="本场暂无可回放录音" xml:space="preserve"><value>No recording available</value></data>
+  <data name="录音可能已清理，或本场未保存原声。" xml:space="preserve"><value>Audio might have been removed or was not saved for this meeting.</value></data>
+  <data name="有一条速记未保存" xml:space="preserve"><value>Unsaved quick memo</value></data>
+  <data name="取消可返回原会议重试或复制速记。继续将丢弃本条速记。" xml:space="preserve"><value>Cancel to retry saving or copy the memo. Continuing discards it.</value></data>
+  <data name="丢弃并继续" xml:space="preserve"><value>Discard and continue</value></data>
+  <data name="有手记尚未保存" xml:space="preserve"><value>Unsaved memos</value></data>
+  <data name="退出将丢失未保存的草稿。取消退出后，可回到原会议重试或复制内容。" xml:space="preserve"><value>Quitting will discard unsaved drafts. Cancel to retry saving or copy them in the original meeting.</value></data>
+  <data name="将删除本场录音、逐字稿、纪要和手记（含未保存的草稿），无法恢复。" xml:space="preserve"><value>The recording, transcript, notes and memos (including unsaved drafts) will be permanently deleted.</value></data>
+  <data name="已清理 {0} 场录音，释放 {1}，保留文字记录。" xml:space="preserve"><value>Removed {0} recording(s), freeing {1}. Text was kept.</value></data>
+  <data name="清理了 {0}/{1} 场录音。请检查文件占用或写入权限后重试。" xml:space="preserve"><value>Removed {0} of {1} recordings. Check for open files and write permissions, then try again.</value></data>
+  <data name="清理已保存的录音？" xml:space="preserve"><value>Delete saved recordings?</value></data>
+  <data name="将删除 {0} 场会议的录音（约 {1}），保留文字记录。尚未生成回放的录音不在本次清理范围内。" xml:space="preserve"><value>Recordings from {0} meeting(s) (about {1}) will be deleted. Text and recordings not yet ready for playback will be kept.</value></data>
+  <data name="确认清理录音" xml:space="preserve"><value>Delete recordings</value></data>
+  <data name="搜索未完成，请重试。" xml:space="preserve"><value>Search did not finish. Please try again.</value></data>
+  <data name="已处理 {0}/{1} 段，修正 {2} 句，待确认 {3} 句，冲突 {4} 句，忽略 {5} 条。" xml:space="preserve"><value>Processed {0}/{1} sections: {2} corrected, {3} awaiting review, {4} conflicts, {5} ignored.</value></data>
+  <data name="有 {0} 段未完成，可仅重试这些段。" xml:space="preserve"><value>{0} incomplete section(s). You can retry just those sections.</value></data>
+  <data name="精校结果已过期，请重新精校。" xml:space="preserve"><value>This review is out of date. Start a new pass.</value></data>
+  <data name="撤销精校" xml:space="preserve"><value>Undo polish</value></data>
+  <data name="撤销最近一次精校？" xml:space="preserve"><value>Undo the latest polish?</value></data>
+  <data name="将恢复本次修改的 {0} 句，保留人工修改，并清除待确认建议和重试记录。" xml:space="preserve"><value>Revert {0} line(s) from the latest pass and clear pending suggestions and retries. Manual edits will be kept.</value></data>
+  <data name="已撤销 {0} 句，保留 {1} 句后续修改。" xml:space="preserve"><value>Reverted {0} line(s). Kept {1} later edit(s).</value></data>
+  <data name="重新精校？" xml:space="preserve"><value>Start a new pass?</value></data>
+  <data name="重新精校将替换待确认的建议和未完成的分段。" xml:space="preserve"><value>This replaces suggestions awaiting review and unfinished sections.</value></data>
+  <data name="逐字稿精校已结束，请回到原会议查看结果。" xml:space="preserve"><value>Polishing ended. Open the original meeting to review the result.</value></data>
+  <data name="重试 {0} 段" xml:space="preserve"><value>Retry {0}</value></data>
+  <data name="将逐字稿、标题、词库和已保存手记交给当前 AI 引擎精校。关键改动需逐句确认。" xml:space="preserve"><value>Sends the transcript, title, glossary and saved memos to the selected AI engine. Review flagged changes one line at a time.</value></data>
+  <data name="保留原句" xml:space="preserve"><value>Keep original</value></data>
+  <data name="采纳此句" xml:space="preserve"><value>Accept change</value></data>
+  <data name="请核对关键改动 · {0} · 还有 {1} 句" xml:space="preserve"><value>Review flagged change · {0} · {1} left</value></data>
+  <data name="原句：{0}" xml:space="preserve"><value>Original: {0}</value></data>
+  <data name="建议：{0}" xml:space="preserve"><value>Suggestion: {0}</value></data>
+  <data name="原句已变更，保留当前内容。" xml:space="preserve"><value>The original has changed. Your current text was kept.</value></data>
+  <data name="无法定位原手记 N{0}：手记已删除或此版本缺少来源记录。" xml:space="preserve"><value>Cannot locate memo N{0}. It was removed or its source could not be verified.</value></data>
+  <data name="该版本的 N{0} 现在是 N{1}。" xml:space="preserve"><value>N{0} in this version is now N{1}.</value></data>
+  <data name="查看此版本引用的手记" xml:space="preserve"><value>View memos cited in this version</value></data>
+  <data name="来源未核实" xml:space="preserve"><value>Source unverified</value></data>
+  <data name="原文或手记已变更" xml:space="preserve"><value>Source changed</value></data>
+  <data name="此版本缺少生成时的来源记录，无法核实手记编号。" xml:space="preserve"><value>This version has no verified record of the original memo numbers.</value></data>
+  <data name="生成此版本后，逐字稿或手记有变更。可重新生成纪要。" xml:space="preserve"><value>The transcript or memos have changed since this version was generated. You can generate new notes.</value></data>
+  <data name="无法唯一识别这条手记。请复制内容并新建手记。" xml:space="preserve"><value>This memo has no unique ID. Copy the text into a new memo.</value></data>
 </root>

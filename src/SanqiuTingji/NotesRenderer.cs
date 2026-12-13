@@ -291,12 +291,25 @@ public static class NotesRenderer
             cite.BorderThickness = new Thickness(1);
             cite.Margin = new Thickness(10, Math.Max(0, (k.Size * 1.6 - 18) / 2), 0, 0);
             cite.VerticalAlignment = VerticalAlignment.Top;
-            cite.ToolTip = k.OnUserNoteClick != null ? "参考了你的手记，点击跳转到对应手记" : "参考了你的手记";
             if (k.OnUserNoteClick != null)
             {
-                var firstRef = noteRefs[0];
+                var refs = noteRefs.Where(n => n > 0).Distinct().ToArray();
+                UiText.Set(cite, "ToolTip", () => L.T("查看此版本引用的手记"));
                 cite.Cursor = System.Windows.Input.Cursors.Hand;
-                cite.MouseLeftButtonUp += (_, e) => { e.Handled = true; k.OnUserNoteClick(firstRef); };
+                cite.MouseLeftButtonUp += (_, e) =>
+                {
+                    e.Handled = true;
+                    if (refs.Length == 1) { k.OnUserNoteClick(refs[0]); return; }
+                    if (refs.Length == 0) return;
+                    var menu = new ContextMenu { PlacementTarget = cite };
+                    foreach (var number in refs)
+                    {
+                        var item = new MenuItem { Header = $"N{number}" };
+                        item.Click += (_, _) => k.OnUserNoteClick(number);
+                        menu.Items.Add(item);
+                    }
+                    menu.IsOpen = true;
+                };
             }
             Grid.SetColumn(cite, 2);
             g.Children.Add(cite);

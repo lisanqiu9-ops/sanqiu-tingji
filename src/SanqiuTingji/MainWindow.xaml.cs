@@ -72,7 +72,7 @@ public partial class MainWindow : Window
                 e.Handled = true;
             }
         };
-        Closed += (_, _) => { DisposeAudioPlayback(); DisposeMediaImport(); DisposeNotices(); memoHighlightTimer?.Stop(); model.NotesChanged -= RefreshNotesControls; model.Store.Changed -= QueueStoreRefresh; searchTimer.Stop(); listTimer.Stop(); cliTickTimer.Stop(); toastTimer.Stop(); StopCliMotion(); };
+        Closed += (_, _) => { librarySearch?.Cancel(); model.PolishChanged -= RefreshPolishControls; DisposeAudioPlayback(); DisposeMediaImport(); DisposeNotices(); memoHighlightTimer?.Stop(); model.NotesChanged -= RefreshNotesControls; model.Store.Changed -= QueueStoreRefresh; searchTimer.Stop(); listTimer.Stop(); cliTickTimer.Stop(); toastTimer.Stop(); StopCliMotion(); };
         StateChanged += (_, _) =>
         {
             UpdateMaximizeChrome();
@@ -190,7 +190,9 @@ public partial class MainWindow : Window
     private void RequestList()
     {
         listPending = true;
-        if (WindowState == WindowState.Minimized || listTimer.IsEnabled) return;
+        // Do not starve a long-running query by restarting it for every live update.
+        // New keywords and scope changes still cancel immediately via RefreshList.
+        if (WindowState == WindowState.Minimized || listTimer.IsEnabled || librarySearch != null) return;
         var wait = listShown + listTimer.Interval - DateTime.Now;
         if (wait <= TimeSpan.Zero) RefreshList();
         else
@@ -214,14 +216,50 @@ public partial class MainWindow : Window
             : "已切换为「按会议原始时间」排序");
     }
 
+    private CancellationTokenSource? librarySearch;
     private void RefreshList()
     {
         listTimer.Stop();
         listTimer.Interval = TimeSpan.FromSeconds(1);
         listPending = false;
         listShown = DateTime.Now;
+        librarySearch?.Cancel();
+        librarySearch = null; // A cancelled scan no longer owns the next refresh, even on clear.
         var q = SearchBox.Text.Trim();
         SearchHint.Visibility = q.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (q.Length == 0) ShowLibraryRows(q, null);
+        else SearchLibrary(q);
+    }
+
+    private async void SearchLibrary(string query)
+    {
+        using var request = new CancellationTokenSource();
+        librarySearch = request;
+        var ids = model.Store.All.Where(InLibraryScope).Select(s => s.Id).ToArray();
+        try
+        {
+            var matches = await Task.Run(() => model.Store.Search(ids, query, request.Token), request.Token);
+            if (request.IsCancellationRequested || request != librarySearch) return;
+            ShowLibraryRows(query, matches);
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+        catch (Exception e)
+        {
+            Log.Debug($"library: search failed ({e.GetType().Name})");
+            if (!request.IsCancellationRequested) ShowGlassToast(L.T("搜索未完成，请重试。"));
+        }
+        finally
+        {
+            if (librarySearch == request)
+            {
+                librarySearch = null;
+                if (listPending && !request.IsCancellationRequested) RequestList();
+            }
+        }
+    }
+
+    private void ShowLibraryRows(string q, HashSet<string>? matchingIds)
+    {
         var sortByAdded = model.Settings.LibrarySortByAdded;
         if (LibrarySortBtn != null)
         {
@@ -236,7 +274,7 @@ public partial class MainWindow : Window
             : model.Store.All.OrderByDescending(s => s.StartedAt).ThenByDescending(s => s.AddedAt);
         var rows = ordered
             .Where(InLibraryScope)
-            .Where(s => SessionSearch.Matches(s, q) || (q.Length > 0 && DisplayTitle(s).Contains(q, StringComparison.OrdinalIgnoreCase)))
+            .Where(s => matchingIds == null || matchingIds.Contains(s.Id) || DisplayTitle(s).Contains(q, StringComparison.OrdinalIgnoreCase))
             .Select(s =>
             {
                 var local = s.StartedAt.ToLocalTime();
@@ -247,7 +285,7 @@ public partial class MainWindow : Window
                     $"{stamp} · {Minutes(s)} · {L.F("{0} 句", s.Lines.Count)}")
                 {
                     Archived = model.Store.IsArchived(s.Id),
-                    HasAudio = SanqiuTingji.Audio.MeetingAudioStore.FindAudioPath(model.Store, s.Id) != null,
+                    HasAudio = SanqiuTingji.Audio.MeetingAudioStore.HasAudioFile(model.Store, s.Id),
                     UserNoteCount = s.UserNotes?.Count ?? 0,
                 };
             })
@@ -263,7 +301,10 @@ public partial class MainWindow : Window
         var row = shown.FirstOrDefault(r => r.Id == keep) ?? shown.FirstOrDefault(r => r.Id == rows.FirstOrDefault()?.Id);
         if (row == null)
         {
+            FinishTitleEdit();
             selected = null;
+            shownSuggestion = null;
+            PolishBefore.Text = PolishAfter.Text = "";
             shownSession = pendingTranscript = null;
             UpdateCliProgressBanner(false);
             lines.Clear();
@@ -294,18 +335,19 @@ public partial class MainWindow : Window
 
     private void ShowDetail(string id, bool keepTab, bool forceSwitch = false)
     {
-        var s = model.Store.Get(id);
+        var s = model.Store.Snapshot(id);
         if (s == null) { Detail.Visibility = Visibility.Collapsed; return; }
         var switched = forceSwitch || selected != id;
         if (switched)
         {
+            FinishTitleEdit();
             LibraryError.Visibility = Visibility.Collapsed;
             OnSessionSwitchedForVersions(id);
         }
         selected = id;
         Detail.Visibility = Visibility.Visible;
         EmptyText.Visibility = Visibility.Collapsed;
-        if (!TitleBox.IsKeyboardFocused) TitleBox.Text = DisplayTitle(s);
+        if (switched || !TitleBox.IsKeyboardFocused) TitleBox.Text = DisplayTitle(s);
         var memoMeta = s.UserNotes is { Count: > 0 } unMeta ? $" · {unMeta.Count} 条手记" : "";
         UiText.Set(MetaText, "Text", () => L.F("{0:yyyy年M月d日 HH:mm} · 时长 {1} · {2} 句{3}", s.StartedAt.ToLocalTime(), Minutes(s), s.Lines.Count, (s.Id == model.LiveSessionId ? " · 正在记录" : "")) + memoMeta + LibraryMeta(s.Id));
         if (switched) lines.Clear();
@@ -316,17 +358,15 @@ public partial class MainWindow : Window
         var chooseTab = !keepTab && switched;
         var preferNotes = displayedNotes is { IsEmpty: false } || model.NotesRunFor(id) != null || notesOutcomes.ContainsKey(id);
         var preferMemos = !preferNotes && s.Lines.Count == 0 && (s.UserNotes?.Count ?? 0) > 0;
-        if (model.Store.Snapshot(id) is { } snap)
-        {
-            pendingTranscript = snap;
-            if ((chooseTab ? (!preferNotes && !preferMemos) : TabLines.IsChecked == true) || SearchBox.Text.Trim().Length > 0) SyncVisibleTranscript();
-            RenderSpeakers(snap);
-            RefreshMemosPane(snap, versionState, switched);
-            RefreshAudioPane(snap, switched);
-        }
+        var source = new NoteSourceCheck(s);
+        pendingTranscript = s;
+        if ((chooseTab ? (!preferNotes && !preferMemos) : TabLines.IsChecked == true) || SearchBox.Text.Trim().Length > 0) SyncVisibleTranscript();
+        RenderSpeakers(s);
+        RefreshMemosPane(s, versionState, switched, source);
+        RefreshAudioPane(s, switched);
         RenderTemplateBox(s);
         var isBusy = model.NotesRunFor(id) != null || model.Notes.GeneratingId == id;
-        RenderVersionChrome(s, versionState, viewingVer, activeVer, isPreview, isBusy);
+        RenderVersionChrome(s, versionState, viewingVer, activeVer, isPreview, isBusy, source);
         RefreshNotesControls();
         RefreshPolishControls();
         var hasContent = s.HasContent;
@@ -359,7 +399,7 @@ public partial class MainWindow : Window
         NotesHost.Content = displayedNotes is { IsEmpty: false } n
             ? NotesRenderer.Build(n, s.StartedAt, 14, cards: true, names: names, localizeHeadings: builtIn,
                 termCard: isPreview ? null : BuildTermCard,
-                onUserNoteClick: JumpToUserNote, onTimeClick: JumpToAudioAt)
+                onUserNoteClick: number => JumpToUserNote(id, viewingVer?.Id, number), onTimeClick: JumpToAudioAt)
             : new Border
                 {
                     Style = (Style)FindResource("Panel"),
@@ -473,6 +513,9 @@ public partial class MainWindow : Window
         if (SearchHint != null) SearchHint.Visibility = hasText ? Visibility.Collapsed : Visibility.Visible;
         if (ClearSearchBtn != null) ClearSearchBtn.Visibility = hasText ? Visibility.Visible : Visibility.Collapsed;
         if (refreshingList) return;
+        librarySearch?.Cancel();
+        searchRevision++;
+        SearchNavigation.Visibility = Visibility.Collapsed;
         searchTimer.Stop();
         if (SearchBox.Text.Trim().Length == 0) RefreshList();
         else searchTimer.Start();
@@ -600,6 +643,7 @@ public partial class MainWindow : Window
             e.Handled = true;
             return;
         }
+        if (librarySearch != null) { e.Handled = true; return; }
         MoveSearch(Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? -1 : 1);
         e.Handled = true;
     }
@@ -1247,11 +1291,15 @@ public partial class MainWindow : Window
     private void DeleteSession(string id)
     {
         if (id == model.Store.LiveId || model.Store.Get(id) is not { } session) return;
-        if (!Dialog.Confirm(this, L.F("删除「{0}」？", session.DisplayTitle), L.T("逐字稿和纪要会一起删掉，删除后无法恢复。"), L.T("删除"), danger: true)) return;
+        if (!Dialog.Confirm(this, L.F("删除「{0}」？", session.DisplayTitle), L.T("将删除本场录音、逐字稿、纪要和手记（含未保存的草稿），无法恢复。"), L.T("删除"), danger: true, defaultCancel: true)) return;
         if (loadedAudioSessionId == id) StopAndCloseAudio();
         ClearSessionVersionUiState(id);
         LibraryAction(() => model.Store.Delete(id));
-        if (selected == id && model.Store.Get(id) == null) selected = null;
+        if (model.Store.Get(id) == null)
+        {
+            model.ForgetDeletedMeeting(id);
+            if (selected == id) selected = null;
+        }
         RefreshList();
     }
 
@@ -1272,7 +1320,16 @@ public partial class MainWindow : Window
         }
     }
 
+    // While an async search is in flight the user can start editing the previous row.
+    // Never commit its title to a different meeting when the result changes selection.
+    private string? editingTitleFor;
+    private void Title_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) => editingTitleFor = selected;
     private void Title_LostFocus(object sender, RoutedEventArgs e) => SaveTitle();
+    private void FinishTitleEdit()
+    {
+        SaveTitle();
+        if (TitleBox.IsKeyboardFocused) Keyboard.ClearFocus();
+    }
 
     private void Title_KeyDown(object sender, KeyEventArgs e)
     {
@@ -1283,9 +1340,11 @@ public partial class MainWindow : Window
 
     private void SaveTitle()
     {
-        if (selected == null || model.Store.Get(selected) is not { } s) return;
+        var id = editingTitleFor;
+        editingTitleFor = null;
+        if (id == null || id != selected || model.Store.Get(id) is not { } s) return;
         var t = TitleBox.Text.Trim();
-        if (t.Length > 0 && t != DisplayTitle(s)) model.Store.Rename(selected, t);
+        if (t.Length > 0 && t != DisplayTitle(s)) model.Store.Rename(id, t);
     }
 
     private static string DisplayTitle(Session session)

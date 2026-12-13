@@ -64,7 +64,7 @@
                     <TextBlock Text="{local:Loc Key='第 3 步 · AI 服务（可跳过）'}" Style="{StaticResource Overline}"/>
                     <TextBlock Text="{local:Loc Key='接入一个大模型'}" FontSize="22" FontWeight="SemiBold"/>
                     <TextBlock Style="{StaticResource Helper}" FontSize="13" Margin="0,8,0,0"
-                               Text="{local:Loc Key='接入后，开会时会自动整理纪要、识别发言人姓名，人名术语也翻得更准。不接也能正常看字幕。之后可以在设置里添加更多服务、改 Base URL 或换模型。'}"/>
+                               Text="{local:Loc Key='保存并验证将启用云端 API。自动生成纪要和推测姓名需单独开启。跳过也能在本机转写和区分发言人。'}"/>
                     <DockPanel Margin="0,20,0,0">
                         <ComboBox x:Name="SetupPreset" DockPanel.Dock="Right" Width="300" MaxDropDownHeight="360" SelectionChanged="SetupPreset_Changed"/>
                         <TextBlock Text="{local:Loc Key='平台'}" VerticalAlignment="Center"/>

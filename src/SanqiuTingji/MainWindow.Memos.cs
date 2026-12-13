@@ -1,3 +1,4 @@
+using SanqiuTingji.Localization;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
@@ -11,6 +12,7 @@ namespace SanqiuTingji.App;
 public sealed class UserNoteVM : INotifyPropertyChanged
 {
     public string Id { get; }
+    internal string DraftSlot => "edit:" + Id;
     private int number;
     private string text;
     private string timeLabel;
@@ -119,13 +121,13 @@ public partial class MainWindow
         if (MemosList != null) MemosList.ItemsSource = memos;
     }
 
-    private void RefreshMemosPane(Session session, NotesVersionState versionState, bool sessionSwitched)
+    private void RefreshMemosPane(Session session, NotesVersionState versionState, bool sessionSwitched, NoteSourceCheck source)
     {
         if (MemosPane == null) return;
         if (sessionSwitched)
         {
             memos.Clear();
-            MemoInputBox.Text = "";
+            MemoInputBox.Text = model.RejectedMemo(session.Id, AppModel.MainDraft)?.Text ?? "";
         }
 
         var list = session.UserNotes ?? [];
@@ -137,19 +139,34 @@ public partial class MainWindow
             TabMemoCountText.Text = count.ToString();
         }
 
-        var existing = memos.ToDictionary(m => m.Id, StringComparer.Ordinal);
+        var ambiguous = list.GroupBy(n => n.Id, StringComparer.Ordinal)
+            .Where(g => string.IsNullOrWhiteSpace(g.Key) || g.Count() > 1).Select(g => g.Key).ToHashSet();
+        var existing = memos.Where(m => !ambiguous.Contains(m.Id)).GroupBy(m => m.Id, StringComparer.Ordinal)
+            .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
         var desired = new List<UserNoteVM>(count);
         for (var i = 0; i < count; i++)
         {
             var note = list[i];
-            if (existing.TryGetValue(note.Id, out var vm))
+            if (!ambiguous.Contains(note.Id) && existing.Remove(note.Id, out var vm))
             {
                 vm.UpdateFrom(note, i + 1, session.StartedAt);
                 desired.Add(vm);
             }
             else
             {
-                desired.Add(new UserNoteVM(note, i + 1, session.StartedAt));
+                var row = new UserNoteVM(note, i + 1, session.StartedAt);
+                if (!ambiguous.Contains(note.Id) && model.RejectedMemo(session.Id, row.DraftSlot) is { } failed)
+                {
+                    row.EditText = failed.Text;
+                    row.IsEditing = true;
+                }
+                var id = session.Id;
+                row.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName is not (nameof(row.EditText) or nameof(row.IsEditing))) return;
+                    model.TrackMemoDraft(id, row.DraftSlot, row.IsEditing && row.EditText != row.Text ? row.EditText : null);
+                };
+                desired.Add(row);
             }
         }
 
@@ -172,8 +189,7 @@ public partial class MainWindow
 
         // Surface gentle sync prompt when user notes changed after the active version was generated.
         var active = versionState.Active;
-        var sourceHash = SessionStore.ComputeSourceHash(session.Lines, session.UserNotes);
-        var stale = active != null && active.IsTranscriptStale(sourceHash);
+        var stale = active?.IsTranscriptStale(source) == true;
         var isLive = session.Id == model.LiveSessionId;
         MemoSyncBanner.Visibility = count > 0 && stale && !isLive ? Visibility.Visible : Visibility.Collapsed;
 
@@ -185,16 +201,29 @@ public partial class MainWindow
         if (TabMemos != null) TabMemos.IsChecked = true;
     }
 
-    private void JumpToUserNote(int oneBasedNumber)
+    private void JumpToUserNote(string id, string? versionId, int number)
     {
-        if (selected == null || TabMemos == null) return;
-        TabMemos.IsChecked = true;
-        if (oneBasedNumber < 1 || oneBasedNumber > memos.Count) return;
-        var target = memos[oneBasedNumber - 1];
+        if (selected != id || TabMemos == null) return;
+        if (number == 0) { ShowMemosTab(); return; } // Overview, not a citation.
+        if (model.Store.Snapshot(id) is not { } session) return;
+        var versions = LoadVersionState(id);
+        var source = new NoteSourceCheck(session);
+        var note = versions.Find(versionId)?.ResolveUserNote(source, number);
+        if (note == null)
+        {
+            ShowGlassToast(L.F("无法定位原手记 N{0}：手记已删除或此版本缺少来源记录。", number));
+            return;
+        }
+        // A click can beat the throttled refresh after an edit. Reconcile by ID, not position.
+        RefreshMemosPane(session, versions, false, source);
+        if (memos.FirstOrDefault(m => m.Id == note.Id) is not { } target) return;
+        ShowMemosTab();
         HighlightMemo(target.Id);
+        if (target.Number != number) ShowGlassToast(L.F("该版本的 N{0} 现在是 N{1}。", number, target.Number));
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
         {
-            if (MemosList.ItemContainerGenerator.ContainerFromItem(target) is FrameworkElement el)
+            if (selected == id && highlightedMemoId == note.Id &&
+                MemosList.ItemContainerGenerator.ContainerFromItem(target) is FrameworkElement el)
                 el.BringIntoView();
         }));
     }
@@ -226,7 +255,11 @@ public partial class MainWindow
         MemoAddBtn.IsEnabled = selected != null && !string.IsNullOrWhiteSpace(raw);
     }
 
-    private void MemoInputBox_TextChanged(object sender, TextChangedEventArgs e) => UpdateMemoAddButtonState();
+    private void MemoInputBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        UpdateMemoAddButtonState();
+        if (selected is { } id) model.TrackMemoDraft(id, AppModel.MainDraft, MemoInputBox.Text);
+    }
 
     private void MemoInputBox_PreviewKeyDown(object sender, KeyEventArgs e)
     {
@@ -253,8 +286,14 @@ public partial class MainWindow
         var text = MemoInputBox.Text.Trim();
         if (text.Length == 0) return;
         double? atSeconds = model.IsListening && model.LiveSessionId == id ? model.ElapsedSeconds : null;
+        if (model.RejectedMemo(id, AppModel.MainDraft) is { } draft && (draft.Attempted || atSeconds == null)) atSeconds = draft.Time;
         var added = model.Store.AddUserNote(id, text, atSeconds);
-        if (added == null) return;
+        if (added == null)
+        {
+            model.SetRejectedMemo(id, AppModel.MainDraft, MemoInputBox.Text, atSeconds);
+            ShowGlassToast(L.T("手记未保存，内容已保留。请检查磁盘空间或写入权限后重试。"));
+            return;
+        }
         MemoInputBox.Text = "";
         notesKey = "";
         versionBarSignature = null;
@@ -283,11 +322,19 @@ public partial class MainWindow
         }
     }
 
+    private bool CanChangeMemo(UserNoteVM row)
+    {
+        if (!string.IsNullOrWhiteSpace(row.Id) && memos.Contains(row) && memos.Count(m => m.Id == row.Id) == 1) return true;
+        ShowGlassToast(L.T("无法唯一识别这条手记。请复制内容并新建手记。"));
+        return false;
+    }
+
     private void MemoEdit_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not FrameworkElement { DataContext: UserNoteVM vm }) return;
+        if (sender is not FrameworkElement { DataContext: UserNoteVM vm } || !CanChangeMemo(vm)) return;
         foreach (var other in memos)
-            if (other != vm && other.IsEditing) other.IsEditing = false;
+            if (other != vm && other.IsEditing && selected is { } id && model.RejectedMemo(id, other.DraftSlot) == null)
+                other.IsEditing = false;
         vm.EditText = vm.Text;
         vm.IsEditing = true;
     }
@@ -322,31 +369,38 @@ public partial class MainWindow
     private void SaveMemoEdit(UserNoteVM vm)
     {
         if (selected is not { } id) return;
+        if (!CanChangeMemo(vm)) return;
         var next = vm.EditText.Trim();
         if (next.Length == 0)
         {
             ShowGlassToast("手记内容不能为空，如需移除请点删除");
             return;
         }
-        vm.IsEditing = false;
-        if (model.Store.UpdateUserNote(id, vm.Id, next))
+        if (!model.Store.UpdateUserNote(id, vm.Id, next))
         {
-            notesKey = "";
-            versionBarSignature = null;
-            ShowDetail(id, keepTab: true);
-            ShowGlassToast("手记已更新");
+            model.SetRejectedMemo(id, vm.DraftSlot, vm.EditText);
+            ShowGlassToast(L.T("手记未保存，内容已保留。请检查磁盘空间或写入权限后重试。"));
+            return;
         }
+        vm.IsEditing = false;
+        notesKey = "";
+        versionBarSignature = null;
+        ShowDetail(id, keepTab: true);
+        ShowGlassToast(L.T("手记已更新"));
     }
 
     private void MemoDelete_Click(object sender, RoutedEventArgs e)
     {
         if (selected is not { } id || sender is not FrameworkElement { DataContext: UserNoteVM vm }) return;
+        if (!CanChangeMemo(vm)) return;
         if (model.Store.DeleteUserNote(id, vm.Id))
         {
+            model.TrackMemoDraft(id, vm.DraftSlot, null);
             notesKey = "";
             versionBarSignature = null;
             ShowDetail(id, keepTab: true);
-            ShowGlassToast($"已删除手记 {vm.Code}");
+            ShowGlassToast(L.F("已删除手记 {0}", vm.Code));
         }
+        else ShowGlassToast(L.T("手记未删除，请检查磁盘空间或写入权限后重试。"));
     }
 }

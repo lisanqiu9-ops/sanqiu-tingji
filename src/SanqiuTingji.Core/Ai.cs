@@ -257,10 +257,11 @@ public sealed class AiClient
     /// `temperature`: 0 for a judgement that should not change from one call to the next.
     public async Task<string> Chat(string content, string instruction, Priority priority, bool json = false,
         int? maxTokens = 1024, TimeSpan? timeout = null, CancellationToken ct = default, double temperature = 0.2,
-        bool allowThinking = false)
+        bool allowThinking = false, Func<bool>? canSend = null)
     {
         if (Current is not { } p || !HasKey) throw new AiException(AiFailure.NoKey);
         if (State == KeyState.Invalid) throw new AiException(AiFailure.InvalidKey);
+        p = p.Snapshot();
         var body = Body(p, new JsonArray(
             new JsonObject { ["role"] = "system", ["content"] = content },
             new JsonObject { ["role"] = "user", ["content"] = instruction }), maxTokens, json, temperature, allowThinking);
@@ -271,7 +272,7 @@ public sealed class AiClient
             var started = Stopwatch.GetTimestamp();
             try
             {
-                var root = await Post(p, "chat/completions", body, timeout ?? TimeSpan.FromSeconds(30), priority, ct);
+                var root = await Post(p, "chat/completions", body, timeout ?? TimeSpan.FromSeconds(30), priority, ct, canSend);
                 var choice = root["choices"]?[0];
                 var message = choice?["message"] as JsonObject ?? throw new AiException(AiFailure.Parse);
                 var finish = choice?["finish_reason"]?.GetValue<string>();
@@ -332,7 +333,8 @@ public sealed class AiClient
         req.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         using var flight = await Start(req, HttpCompletionOption.ResponseHeadersRead, Priority.Speak, p.Info.Spacing,
-            cts, TimeSpan.FromSeconds(20));
+            cts, TimeSpan.FromSeconds(20), () => Current is { } selected && selected.Id == p.Id
+                && new Uri(BaseOf(selected), "audio/speech") == req.RequestUri);
         using var resp = await flight.Response;
         switch (resp.StatusCode)
         {
@@ -355,7 +357,7 @@ public sealed class AiClient
     }
 
     private async Task<JsonNode> Post(AiProvider p, string path, JsonObject body, TimeSpan timeout,
-        Priority priority = Priority.Notes, CancellationToken ct = default)
+        Priority priority = Priority.Notes, CancellationToken ct = default, Func<bool>? canSend = null)
     {
         using var req = new HttpRequestMessage(HttpMethod.Post, new Uri(BaseOf(p), path));
         if (AIKey.Read(p.Id) is { } key) req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
@@ -363,7 +365,11 @@ public sealed class AiClient
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
-            using var flight = await Start(req, HttpCompletionOption.ResponseContentRead, priority, p.Info.Spacing, cts, timeout);
+            // A queued request can outlive a mode switch or withdrawal of consent. Recheck at each handoff.
+            using var flight = await Start(req, HttpCompletionOption.ResponseContentRead, priority, p.Info.Spacing, cts, timeout,
+                () => Current is { } selected && selected.Id == p.Id && selected.Model == p.Model
+                    && new Uri(BaseOf(selected), path) == req.RequestUri
+                    && (canSend == null || canSend()));
             using var resp = await flight.Response;
             switch (resp.StatusCode)
             {
@@ -417,7 +423,7 @@ public sealed class AiClient
     }
 
     private async Task<Flight> Start(HttpRequestMessage req, HttpCompletionOption option, Priority p, double seconds,
-        CancellationTokenSource cts, TimeSpan timeout)
+        CancellationTokenSource cts, TimeSpan timeout, Func<bool>? canSend = null)
     {
         var ct = cts.Token;
         var spacing = TimeSpan.FromSeconds(seconds);
@@ -463,6 +469,7 @@ public sealed class AiClient
             if (waited > TimeSpan.FromSeconds(5))
                 Log.Debug($"ai: {p} waited {waited.TotalSeconds:F0} s for a free slot ({Queued} still queued)");
             ct.ThrowIfCancellationRequested();
+            if (canSend?.Invoke() == false) throw new AiException(AiFailure.NoKey);
             cts.CancelAfter(timeout); // Queue time is not part of the network timeout.
             sending = true;
             return new Flight(this, http.SendAsync(req, option, ct));

@@ -91,7 +91,7 @@ public static class Snapshot
         {
             panel.Preview(latest.Id);
             Save(panel, folder, "panel-lines", keepOpen: true);
-            // Ended, hidden from captures: the longest header (已保存, 对方看不到, 开始收听).
+            // Ended, with protection enabled (已保存, 已开启防共享, 开始收听).
             panel.OnStopped();
             panel.PreviewShared();
             Save(panel, folder, "panel-ended-shared", keepOpen: true);

@@ -31,6 +31,7 @@ public sealed class LineVM : INotifyPropertyChanged
         get => number;
         private set
         {
+            if (number == value) return;
             Set(ref number, value);
             OnPropertyChanged(nameof(Renamable));
         }
@@ -63,8 +64,10 @@ public sealed class LineVM : INotifyPropertyChanged
         get => dst;
         set
         {
+            if (dst == value) return;
+            var wasVisible = DstVisibility;
             Set(ref dst, value);
-            OnPropertyChanged(nameof(DstVisibility));
+            if (wasVisible != DstVisibility) OnPropertyChanged(nameof(DstVisibility));
         }
     }
     public Visibility DstVisibility => string.IsNullOrEmpty(dst) ? Visibility.Collapsed : Visibility.Visible;
@@ -158,7 +161,7 @@ public sealed class LineVM : INotifyPropertyChanged
     }
 
     private static bool SameFixes(IReadOnlyList<LineFix>? a, IReadOnlyList<LineFix>? b) =>
-        (a?.Count ?? 0) == (b?.Count ?? 0) && (a == null || a.Zip(b!).All(p => p.First.From == p.Second.From && p.First.To == p.Second.To));
+        (a?.Count ?? 0) == (b?.Count ?? 0) && (a is not { Count: > 0 } || a.Zip(b!).All(p => p.First.From == p.Second.From && p.First.To == p.Second.To));
 
     public event PropertyChangedEventHandler? PropertyChanged;
     private void OnPropertyChanged([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new(name));
@@ -175,37 +178,58 @@ public sealed class LineVM : INotifyPropertyChanged
     /// `shown`: the live panel's translations as on screen (see MeetingController.Shown).
     public static void Sync(ObservableCollection<LineVM> list, Session s, bool showDst = true, Func<string, string?>? shown = null)
     {
-        var numbers = SpeakerLabels.Numbers(s.Lines);
-        var names = SpeakerLabels.Names(s);
-        var colors = SpeakerLabels.ColorNumbers(s);
-        var known = list.ToDictionary(v => v.Id);
-        foreach (var l in s.Lines)
+        var (numbers, names, colors) = SpeakerLabels.ForDisplay(s);
+        // The normal append path needs no dictionary. Re-segmentation can change the
+        // prefix, but an unchanged line later in the list may still have an open editor.
+        Dictionary<string, LineVM>? displaced = null;
+        static bool SameLine(LineVM row, TranscriptLine line) => !row.IsUserNote && row.Id == line.Id
+            && row.Seconds == line.T && row.IsMe == (line.Speaker == "me");
+        for (var i = 0; i < s.Lines.Count; i++)
         {
-            if (!known.TryGetValue(l.Id, out var vm))
+            var l = s.Lines[i];
+            if (i < list.Count && !SameLine(list[i], l))
             {
-                vm = new LineVM(l, s.StartedAt);
-                list.Add(vm);
+                displaced = list.Skip(i).GroupBy(v => v.Id).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.First());
+                while (list.Count > i) list.RemoveAt(list.Count - 1);
             }
+            if (i == list.Count)
+                list.Add(displaced != null && displaced.Remove(l.Id, out var old) && SameLine(old, l)
+                    ? old : new LineVM(l, s.StartedAt));
+            var vm = list[i];
             var number = numbers.TryGetValue(l.Id, out var n) ? n : (int?)null;
             var colorNum = number is { } num && colors.TryGetValue(num, out var cn) ? cn : number;
             vm.Update(l, SpeakerLabels.Who(l, numbers, names), number, showDst, number is { } speaker && names.ContainsKey(speaker), shown?.Invoke(l.Id), colorNum);
         }
+        while (list.Count > s.Lines.Count) list.RemoveAt(list.Count - 1);
+    }
+
+    private static bool InTimeOrder(List<TranscriptLine> lines)
+    {
+        for (var i = 1; i < lines.Count; i++)
+            if (lines[i - 1].T > lines[i].T) return false;
+        return true;
     }
 
     /// Live panel stream sync: interleaves recognized lines and user quick-jots in chronological order.
     public static void SyncLiveStream(ObservableCollection<LineVM> list, Session s, bool showDst = true, Func<string, string?>? shown = null)
     {
-        var numbers = SpeakerLabels.Numbers(s.Lines);
-        var names = SpeakerLabels.Names(s);
-        var colors = SpeakerLabels.ColorNumbers(s);
-        var known = list.ToDictionary(v => v.Id);
+        if (s.UserNotes is not { Count: > 0 } && InTimeOrder(s.Lines))
+        {
+            Sync(list, s, showDst, shown);
+            return;
+        }
+        var (numbers, names, colors) = SpeakerLabels.ForDisplay(s);
+        // Legacy imports may reuse IDs, even across jots and transcript lines.
+        // Consume each old row at most once; never alias two distinct pieces of text.
+        var known = new Dictionary<(bool Note, string Id), LineVM>(list.Count);
+        foreach (var row in list) known.TryAdd((row.IsUserNote, row.Id), row);
         var lastLineT = s.Lines.Count > 0 ? s.Lines[^1].T : 0;
 
         var entries = new List<(double SortT, int KindOrder, int Seq, LineVM Vm)>(s.Lines.Count + (s.UserNotes?.Count ?? 0));
         for (var i = 0; i < s.Lines.Count; i++)
         {
             var l = s.Lines[i];
-            if (!known.TryGetValue(l.Id, out var vm))
+            if (!known.Remove((false, l.Id), out var vm) || vm.Seconds != l.T || vm.IsMe != (l.Speaker == "me"))
                 vm = new LineVM(l, s.StartedAt);
             var number = numbers.TryGetValue(l.Id, out var n) ? n : (int?)null;
             var colorNum = number is { } num && colors.TryGetValue(num, out var cn) ? cn : number;
@@ -220,7 +244,7 @@ public sealed class LineVM : INotifyPropertyChanged
                 var un = notes[i];
                 var key = "note:" + un.Id;
                 var sortT = un.T ?? (lastLineT + 0.001 + i * 0.0001);
-                if (!known.TryGetValue(key, out var vm))
+                if (!known.Remove((true, key), out var vm) || vm.Seconds != sortT)
                     vm = new LineVM(un, i + 1, s.StartedAt, sortT);
                 else
                     vm.UpdateUserNote(un, i + 1);
@@ -228,28 +252,20 @@ public sealed class LineVM : INotifyPropertyChanged
             }
         }
 
-        entries.Sort((a, b) =>
+        int Compare((double SortT, int KindOrder, int Seq, LineVM Vm) a, (double SortT, int KindOrder, int Seq, LineVM Vm) b)
         {
             var cmp = a.SortT.CompareTo(b.SortT);
             if (cmp != 0) return cmp;
             cmp = a.KindOrder.CompareTo(b.KindOrder);
             return cmp != 0 ? cmp : a.Seq.CompareTo(b.Seq);
-        });
-
-        var desired = entries.Select(e => e.Vm).ToList();
-        var sameOrder = list.Count == desired.Count && !desired.Where((vm, idx) => !ReferenceEquals(list[idx], vm)).Any();
-        if (sameOrder) return;
-
-        // Fast append when only new items arrived at the tail (most common live-meeting path).
-        var isPureAppend = list.Count < desired.Count && !list.Where((vm, idx) => !ReferenceEquals(desired[idx], vm)).Any();
-        if (isPureAppend)
-        {
-            for (var i = list.Count; i < desired.Count; i++) list.Add(desired[i]);
-            return;
         }
-
-        list.Clear();
-        foreach (var vm in desired) list.Add(vm);
+        entries.Sort(Compare);
+        // A new line can precede an untimed jot. Preserve the unchanged prefix and
+        // its text selection rather than resetting the entire live transcript.
+        var prefix = 0;
+        while (prefix < list.Count && prefix < entries.Count && list[prefix] == entries[prefix].Vm) prefix++;
+        while (list.Count > prefix) list.RemoveAt(list.Count - 1);
+        for (var i = prefix; i < entries.Count; i++) list.Add(entries[i].Vm);
     }
 }
 

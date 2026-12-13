@@ -13,6 +13,11 @@ public sealed class AiProvider
     public string BaseUrl { get; set; } = "";
     public string Model { get; set; } = "";
 
+    // Settings edits this object in place. A retry must keep its original endpoint and model.
+    internal AiProvider Snapshot() => (AiProvider)MemberwiseClone();
+
+    // A preset can contain request-builder delegates. Persist only its id, never the computed preset.
+    [System.Text.Json.Serialization.JsonIgnore]
     public ProviderPreset Info => ProviderPreset.Find(Preset);
 }
 

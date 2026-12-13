@@ -34,15 +34,18 @@ public sealed class AppSettings
     public bool ListenMic { get; set; } = true;
     /// The microphone listened to (an endpoint id); null: my real one, never the virtual cable.
     public string? ListenMicId { get; set; }
-    /// Keep the live panel and subtitles out of screenshots, recordings and screen shares (with a
-    /// badge). Off by default: people screenshot the panel. (Replaces NotesCapturable, whose saved
-    /// "false" would otherwise keep hiding it.)
-    public bool HideFromCaptures { get; set; }
+    /// New profiles start protected; respect a previous explicit choice on upgrade.
+    public bool HideFromCaptures { get; set; } = true;
     /// Translate the subtitles. Off by default: many meetings only need the words and the notes,
     /// and with it off nothing is sent to a translator.
     public bool TranslationOn { get; set; }
     /// Tell the other side's voices apart (发言人 1、发言人 2…). On by default.
     public bool SpeakerVoices { get; set; } = true;
+    /// Separate consent for sending transcript text to the selected API. Never infer this from a saved key.
+    public bool SpeakerNameGuessOn { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool CanGuessSpeakerNames => AiMode == AiEngineMode.CloudApi && SpeakerNameGuessOn && SpeakerVoices;
+    public AiProvider? CloudProvider() => AiMode == AiEngineMode.CloudApi ? ActiveProvider() : null;
     /// After a meeting, check who said what again over its whole recording (kept until then). On by default.
     public bool RedoSpeakers { get; set; } = true;
     /// Keep a compact M4A recording inside each meeting folder for synchronized playback (deletable independently).
@@ -127,16 +130,25 @@ public sealed class AppSettings
         return new();
     }
 
-    public void Save()
+    private readonly object writer = new();
+    public void Save() => TrySave();
+
+    public bool TrySave()
     {
-        try
+        lock (writer)
         {
-            Directory.CreateDirectory(Paths.Roaming);
-            System.IO.File.WriteAllText(File, JsonSerializer.Serialize(this, Json.Options));
-        }
-        catch
-        {
-            Log.Debug("settings: save failed");
+            try
+            {
+                Directory.CreateDirectory(Paths.Roaming);
+                System.IO.File.WriteAllText(File + ".tmp", JsonSerializer.Serialize(this, Json.Options));
+                System.IO.File.Move(File + ".tmp", File, true);
+                return true;
+            }
+            catch
+            {
+                Log.Debug("settings: save failed");
+                return false;
+            }
         }
     }
 }

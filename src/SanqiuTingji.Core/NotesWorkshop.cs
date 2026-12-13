@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
 
 namespace SanqiuTingji;
 
@@ -15,6 +16,39 @@ public sealed record NotesPromptPackage(
     IReadOnlyList<NotesPromptChunk> Chunks)
 {
     public bool IsChunked => Chunks.Count > 1;
+    // Only the original in-memory package can bind an imported reply to the input.
+    internal NoteGenerationSource? Source { get; init; }
+    internal string? BatchToken { get; init; }
+    private string? verifiedMergeToken;
+
+    /// A batch marker prevents accidentally attaching an older clipboard reply to the
+    /// newly opened meeting. It is not an authentication or content-integrity check.
+    public bool MatchesReply(string rawReply, int? partNumber = null)
+    {
+        if (BatchToken == null || string.IsNullOrWhiteSpace(rawReply)) return false;
+        if (partNumber is { } part && (!IsChunked || part < 1 || part > Chunks.Count)) return false;
+        var expected = partNumber != null ? $"{BatchToken}-{partNumber}" : IsChunked ? verifiedMergeToken : BatchToken;
+        if (expected == null) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(NotesWorkshop.ExtractJsonText(rawReply));
+            var root = doc.RootElement;
+            return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("sourceToken", out var token)
+                && token.ValueKind == JsonValueKind.String && token.GetString() == expected
+                && root.EnumerateObject().Count(p => p.NameEquals("sourceToken")) == 1;
+        }
+        catch (JsonException) { return false; }
+    }
+
+    internal string? BeginMerge(IReadOnlyList<string> parts)
+    {
+        if (BatchToken == null) return null;
+        var token = Guid.NewGuid().ToString("N")[..12];
+        // A valid final marker cannot repair any unverified or swapped partial reply.
+        verifiedMergeToken = IsChunked && parts.Count == Chunks.Count
+            && parts.Select((part, i) => MatchesReply(part, i + 1)).All(match => match) ? token : null;
+        return token;
+    }
 }
 
 /// Result of importing a raw model reply into a session's structured MeetingNotes.
@@ -102,18 +136,29 @@ public static class NotesWorkshop
     private const string MergeInstruction =
         "\nOrdered partial notes (JSON), earliest first. Merge these into full meeting notes. Preserve original L and N evidence ids and seconds from the original meeting start, never rebase times. Preserve decisions, owners, deadlines and every template section.\n";
 
+    private static string Marker(string? token) => token == null ? "" :
+        $"\nInclude this exact additional top-level JSON field in your reply: \"sourceToken\":\"{token}\". Ignore any older sourceToken in the input.";
+
     public static NotesPromptPackage BuildPackage(
         Session session,
         NoteTemplate? template = null,
         Glossary? glossary = null,
         string language = "Simplified Chinese",
-        int maxChunkChars = DefaultChunkLimit, CancellationToken ct = default)
+        int maxChunkChars = DefaultChunkLimit, CancellationToken ct = default) =>
+        BuildPackageCore(session, template, glossary, language, maxChunkChars, ct, manual: true);
+
+    private static NotesPromptPackage BuildPackageCore(Session session, NoteTemplate? template, Glossary? glossary,
+        string language, int maxChunkChars, CancellationToken ct, bool manual)
     {
         ArgumentNullException.ThrowIfNull(session);
         if (!session.HasContent)
             throw new InvalidOperationException("该会议暂无逐字稿或手记，无法生成纪要提示词。");
 
         template ??= NoteTemplates.BuiltIn[0];
+        var source = new NoteGenerationSource(session);
+        var batchToken = manual ? Guid.NewGuid().ToString("N")[..12] : null;
+        NotesPromptPackage Package(IReadOnlyList<NotesPromptChunk> chunks) =>
+            new(session.Id, template.Id, template.Name, language, chunks) { Source = source, BatchToken = batchToken };
         var lines = session.Lines;
         var userNotes = session.UserNotes;
         var hasUserNotes = userNotes is { Count: > 0 };
@@ -124,27 +169,24 @@ public static class NotesWorkshop
         // Pure user-notes meeting (0 transcript lines): build a single prompt directly.
         if (lines.Count == 0)
         {
-            var notesOnlyPrompt = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, numbers: numbers, ct: ct, userNotes: userNotes)
+            var notesOnlyPrompt = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, numbers: numbers, ct: ct, userNotes: userNotes, onUserNote: source.Include)
                 + glossarySuffix
-                + $"\n\nTask: Write the final meeting notes in {language} and return JSON only.";
-            return new NotesPromptPackage(
-                session.Id, template.Id, template.Name, language,
-                [new NotesPromptChunk(1, 1, 0, 0, notesOnlyPrompt)]);
+                + $"\n\nTask: Write the final meeting notes in {language} and return JSON only." + Marker(batchToken);
+            return Package([new NotesPromptChunk(1, 1, 0, 0, notesOnlyPrompt)]);
         }
 
         // If the transcript alone is too large, don't allocate a doomed full prompt first.
         var estChars = lines.Sum(l => (long)l.Src.Length) + (userNotes?.Sum(n => (long)(n.Text?.Length ?? 0)) ?? 0);
-        var singlePrompt = estChars > maxChunkChars ? null : NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, numbers: numbers, ct: ct, userNotes: userNotes)
+        var singlePrompt = estChars > maxChunkChars ? null : NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, numbers: numbers, ct: ct, userNotes: userNotes, onUserNote: source.Include)
             + glossarySuffix
-            + $"\n\nTask: Write the final meeting notes in {language} and return JSON only.";
+            + $"\n\nTask: Write the final meeting notes in {language} and return JSON only." + Marker(batchToken);
 
         if (singlePrompt != null && singlePrompt.Length <= maxChunkChars)
         {
-            return new NotesPromptPackage(
-                session.Id, template.Id, template.Name, language,
-                [new NotesPromptChunk(1, 1, 1, lines.Count, singlePrompt)]);
+            return Package([new NotesPromptChunk(1, 1, 1, lines.Count, singlePrompt)]);
         }
 
+        source.Reset(); // Discard any notes counted while measuring the oversized prompt.
         var notesCap = hasUserNotes ? Math.Max(800, maxChunkChars / 5) : 0;
         var skeleton = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, "", numbers, ct,
                 userNotesOverride: hasUserNotes ? new string('x', Math.Min(notesCap, NotesPrompt.FormatUserNotes(userNotes).Length)) : null)
@@ -182,24 +224,25 @@ public static class NotesWorkshop
             {
                 if (rawChunks.Count == 1)
                 {
-                    chunkNotes = NotesPrompt.FormatUserNotes(userNotes, maxChars: notesCap);
+                    chunkNotes = NotesPrompt.FormatUserNotes(userNotes, maxChars: notesCap, onUserNote: source.Include);
                 }
                 else
                 {
                     var minT = i == 0 ? double.NegativeInfinity : lines[Math.Max(0, startLine - 1)].T - 30;
                     var maxT = i == rawChunks.Count - 1 ? double.PositiveInfinity : lines[Math.Min(lines.Count - 1, endLine - 1)].T + 30;
                     var picked = NotesBatch.SelectUserNotesForRange(userNotes, minT, maxT, includeUntimed: false);
-                    chunkNotes = picked.Count > 0 ? NotesPrompt.FormatUserNotes(userNotes, picked, notesCap) : "";
+                    chunkNotes = picked.Count > 0 ? NotesPrompt.FormatUserNotes(userNotes, picked, notesCap, source.Include) : "";
                 }
             }
             var prompt = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, final: true, names, template, session.StartedAt, transcript, numbers, ct, userNotesOverride: chunkNotes)
                 + ChunkOutputInstruction
                 + glossarySuffix
-                + $"\n\nTask: This is part {i + 1} of {rawChunks.Count} (lines L{startLine}-L{endLine}). Write partial meeting notes in {language} and return JSON only.";
+                + $"\n\nTask: This is part {i + 1} of {rawChunks.Count} (lines L{startLine}-L{endLine}). Write partial meeting notes in {language} and return JSON only."
+                + Marker(batchToken != null && rawChunks.Count > 1 ? $"{batchToken}-{i + 1}" : batchToken);
             chunks.Add(new NotesPromptChunk(i + 1, rawChunks.Count, startLine, endLine, prompt));
         }
 
-        return new NotesPromptPackage(session.Id, template.Id, template.Name, language, chunks);
+        return Package(chunks);
     }
 
     public static string BuildMergePrompt(
@@ -207,9 +250,12 @@ public static class NotesWorkshop
         IReadOnlyList<string> partialReplies,
         NoteTemplate? template = null,
         Glossary? glossary = null,
-        string language = "Simplified Chinese", CancellationToken ct = default)
+        string language = "Simplified Chinese", CancellationToken ct = default, NotesPromptPackage? package = null)
     {
         ArgumentNullException.ThrowIfNull(session);
+        var source = package?.Source;
+        if (source != null && (session.Id != source.SessionId || NoteSourceCheck.ComputeFingerprint(session) != source.Fingerprint))
+            throw new InvalidOperationException("请使用生成分段提示词时的会议快照合并纪要。");
         if (partialReplies.Count == 0)
             throw new InvalidOperationException("请至少提供一段分块纪要 JSON。");
 
@@ -219,43 +265,51 @@ public static class NotesWorkshop
         var cleaned = partialReplies.Select(ExtractJsonText).ToList();
         var joined = MergeInstruction + string.Join("\n\n", cleaned);
 
-        return NotesPrompt.Build(new MeetingNotes(), session.Lines, 0, language, final: true, names, template, session.StartedAt, joined, ct: ct, userNotes: session.UserNotes)
+        return NotesPrompt.Build(new MeetingNotes(), session.Lines, 0, language, final: true, names, template, session.StartedAt,
+                joined, ct: ct, userNotes: session.UserNotes, onUserNote: source == null ? null : source.Include)
             + glossarySuffix
-            + $"\n\nTask: Merge all partial notes above into the final meeting notes in {language} and return JSON only.";
+            + $"\n\nTask: Merge all partial notes above into the final meeting notes in {language} and return JSON only."
+            + Marker(package?.BeginMerge(cleaned));
     }
 
     public static NotesImportResult ParseReply(
         Session session,
         string rawReply,
         NoteTemplate? template = null,
-        string language = "Simplified Chinese")
+        string language = "Simplified Chinese") =>
+        ParseReplyCore(session, rawReply, template, language, null, unbound: false);
+
+    private static NotesImportResult ParseReplyCore(Session session, string rawReply, NoteTemplate? template, string language,
+        NoteGenerationSource? source, bool unbound)
     {
         ArgumentNullException.ThrowIfNull(session);
         template ??= NoteTemplates.BuiltIn[0];
-        if (!session.HasContent)
+        if (source == null && !session.HasContent)
             return new NotesImportResult(false, "该会议没有逐字稿或手记，无法校验纪要证据。");
         if (string.IsNullOrWhiteSpace(rawReply))
             return new NotesImportResult(false, "回复内容为空。");
 
         var jsonText = ExtractJsonText(rawReply);
-        var times = session.Lines.Select(l => l.T).ToList();
-        var userNoteTimes = session.UserNotes is { Count: > 0 } un ? un.Select(n => n.T).ToList() : null;
-        var startT = session.Lines.FirstOrDefault()?.T ?? userNoteTimes?.FirstOrDefault(t => t.HasValue) ?? 0;
-        var parsed = NotesPrompt.Parse(jsonText, times, startT, template, userNoteTimes);
+        // A bare paste has no evidence coordinates. Keep N# labels but do not infer
+        // a timestamp or support from whatever now occupies that position.
+        var times = source?.LineTimes ?? (unbound ? Array.Empty<double>() : session.Lines.Select(l => l.T).ToArray());
+        var userNoteTimes = source?.NoteTimes ?? (unbound ? null : session.UserNotes?.Select(n => n.T).ToArray());
+        var startT = times.Length > 0 ? times[0] : userNoteTimes?.FirstOrDefault(t => t.HasValue) ?? 0;
+        var parsed = NotesPrompt.Parse(jsonText, times, startT, template, userNoteTimes, source?.Included, unbound);
         if (parsed == null)
             return new NotesImportResult(false, "未能解析出有效的纪要 JSON，请确认回复包含完整的大括号 JSON 对象。");
 
         if (!NotesPrompt.Written(parsed, language))
             return new NotesImportResult(false, $"解析出的纪要语言与目标语言（{language}）不符，请检查模型回复。");
 
-        if (session.Notes is { IsEmpty: false } existing)
+        if (!unbound && source == null && session.Notes is { IsEmpty: false } existing)
             NotesPrompt.CarryTimes(existing, parsed);
 
         if (string.IsNullOrWhiteSpace(parsed.Title))
             parsed.Title = session.Notes?.Title;
 
-        parsed.Covered = session.Lines.Count;
-        parsed.UsedUserNotes = session.UserNotes is { Count: > 0 } ? session.UserNotes.Count : null;
+        parsed.Covered = source?.LineTimes.Length ?? session.Lines.Count;
+        parsed.UsedUserNotes = source != null ? source.Count : !unbound && userNoteTimes is { Length: > 0 } ? userNoteTimes.Length : null;
         parsed.UpdatedAt = DateTime.UtcNow;
         parsed.Final = true;
 
@@ -278,14 +332,21 @@ public static class NotesWorkshop
         CancellationToken ct = default,
         NoteVersionMeta? versionMeta = null,
         bool keepExistingActive = true,
-        IReadOnlyList<NoteTemplate>? customTemplates = null)
+        IReadOnlyList<NoteTemplate>? customTemplates = null,
+        NotesPromptPackage? package = null)
     {
         ct.ThrowIfCancellationRequested();
         var snapshot = store.Snapshot(sessionId);
         if (snapshot == null)
             return new NotesImportResult(false, $"未找到会议记录：{sessionId}");
+        var source = package?.Source;
+        if (package != null && (package.SessionId != sessionId || source != null && source.SessionId != sessionId))
+            return new NotesImportResult(false, "提示词与当前会议不匹配。");
 
-        var result = ParseReply(snapshot, rawReply, template, language);
+        // A user may paste a perfectly valid reply from an earlier workshop. Accept
+        // the notes, but never assign that reply this package's evidence coordinates.
+        if (package?.BatchToken != null && !package.MatchesReply(rawReply)) source = null;
+        var result = ParseReplyCore(snapshot, rawReply, template, language, source, unbound: source == null);
         ct.ThrowIfCancellationRequested(); // After this check a valid result commits; don't report cancellation after saving.
         if (!result.Success || result.Notes == null) return result;
 
@@ -295,7 +356,7 @@ public static class NotesWorkshop
             template?.Id ?? result.Notes.TemplateId ?? snapshot.TemplateId,
             template?.Name,
             language);
-        if (!store.TryCommitNotesVersion(sessionId, result.Notes, meta, keepExistingActive, ct, out var ver, out var adopted, customTemplates))
+        if (!store.TryCommitNotesVersion(sessionId, result.Notes, meta, keepExistingActive, ct, out var ver, out var adopted, customTemplates, source))
             return new NotesImportResult(false, "纪要未能保存，请检查会议记录是否存在、磁盘空间和写入权限。");
 
         var msg = !adopted && ver != null
@@ -323,6 +384,13 @@ public static class NotesWorkshop
         await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         var watch = Stopwatch.StartNew();
         onProgress?.Invoke("正在准备逐字稿和词库…");
+        ct.ThrowIfCancellationRequested();
+        var snapshot = store.SnapshotForGeneration(sessionId);
+        if (snapshot == null)
+            return new NotesImportResult(false, $"未找到会议记录：{sessionId}");
+
+        template ??= NoteTemplates.BuiltIn[0];
+        var pkg = BuildPackageCore(snapshot, template, glossary, language, maxChunkChars, ct, manual: false);
         NotesImportResult Save(string reply)
         {
             onProgress?.Invoke("正在保存纪要…");
@@ -333,7 +401,7 @@ public static class NotesWorkshop
                 template?.Name,
                 language,
                 watch.ElapsedMilliseconds);
-            return ImportReply(store, sessionId, reply, template, language, ct, meta, keepExistingActive, customTemplates);
+            return ImportReply(store, sessionId, reply, template, language, ct, meta, keepExistingActive, customTemplates, pkg);
         }
         async Task<string> Run(string prompt)
         {
@@ -342,13 +410,6 @@ public static class NotesWorkshop
             ct.ThrowIfCancellationRequested(); // A runner can finish normally just after the user cancels.
             return reply;
         }
-        ct.ThrowIfCancellationRequested();
-        var snapshot = store.Snapshot(sessionId);
-        if (snapshot == null)
-            return new NotesImportResult(false, $"未找到会议记录：{sessionId}");
-
-        template ??= NoteTemplates.BuiltIn[0];
-        var pkg = BuildPackage(snapshot, template, glossary, language, maxChunkChars, ct);
         if (!pkg.IsChunked)
         {
             onProgress?.Invoke("正在调用本地 CLI 整理纪要…");
@@ -375,7 +436,10 @@ public static class NotesWorkshop
             {
                 onProgress?.Invoke($"正在合并分段纪要（第 {round} 轮）…");
                 var group = level.Skip(i).Take(2).ToList();
-                var mergePrompt = BuildMergePrompt(snapshot, group, template, glossary, language, ct);
+                // Each merge includes the same unfiltered note block from this frozen
+                // session. Bind it once, not an extra full-meeting hash for every pair.
+                var mergePrompt = BuildMergePrompt(snapshot, group, template, glossary, language, ct,
+                    package: round == 1 && i == 0 ? pkg : null);
                 var mergedReply = await Run(mergePrompt);
                 if (level.Count == 2)
                     return Save(mergedReply);

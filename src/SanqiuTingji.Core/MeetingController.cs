@@ -21,6 +21,12 @@ public sealed class MeetingController
     public event Action<MeetingEndWatch.Pending?>? EndPending;
     /// The after-meeting check changed the record: session id, lines relabelled, lines split.
     public event Action<string, int, int>? Redone;
+    /// Status for a specific meeting; the previous meeting may finish saving during the next one.
+    public event Action<string, RecordingStatus>? RecordingStatusChanged;
+    public bool KeepsRecording { get; private set; }
+    public RecordingStatus LastRecordingStatus => lastRecordingStatus;
+    private volatile RecordingStatus lastRecordingStatus;
+    private string? lastEndedId;
 
     /// Runs the after-meeting check (MeetingRedo with the app's models); null leaves records as heard.
     /// Its arguments: the recording read a stretch at a time, the lines, and a step callback.
@@ -31,8 +37,10 @@ public sealed class MeetingController
     /// or null. Runs in the background; the line is updated when it answers.
     public Func<string, Task<List<LineFix>?>>? CheckLine { get; set; }
     /// One recording per channel (the PC, the microphone), checked separately after the meeting.
-    private readonly NAudio.Wave.WaveFileWriter?[] recording = new NAudio.Wave.WaveFileWriter?[2];
-    private readonly string?[] recordingPath = new string?[2];
+    private readonly WaveFileWriter?[] recording = new WaveFileWriter?[2];
+    private readonly RecordingSignal[] signal = new RecordingSignal[2];
+    private PendingRecording? pendingRecording;
+    private bool recordingFailed;
     private readonly object recordingGate = new();
     private long lastRecordingFlushTicks;
     /// Lines heard on the microphone in this meeting (by id): the after-meeting check runs them
@@ -140,6 +148,16 @@ public sealed class MeetingController
     private void StartCore(IAudioSource source)
     {
         if (IsListening) return;
+        var s = BeginSession();
+        listen.Start(source);
+        endWatch = new MeetingEndWatch(EndConfig(), DateTime.Now);
+        endTimer = new Timer(_ => { lock (lifecycle) { if (SessionId == s.Id && !paused) TickEnd(); } }, null, 5000, 5000);
+        Log.Debug($"meeting: started {s.Id}");
+        StateChanged?.Invoke();
+    }
+
+    internal Session BeginSession()
+    {
         paused = false;
         var s = store.Begin();
         lock (gate)
@@ -156,12 +174,10 @@ public sealed class MeetingController
         StartRecording(s.Id);
         notes.Language = NotesLanguage;
         notes.Begin(s.Id);
-        listen.Start(source);
-        endWatch = new MeetingEndWatch(EndConfig(), DateTime.Now);
-        endTimer = new Timer(_ => { lock (lifecycle) { if (SessionId == s.Id && !paused) TickEnd(); } }, null, 5000, 5000);
-        Log.Debug($"meeting: started {s.Id}");
-        StateChanged?.Invoke();
+        return s;
     }
+
+    internal Task RecordingCompletion { get; private set; } = Task.CompletedTask;
 
     public void Stop(DateTime? at = null)
     {
@@ -176,23 +192,34 @@ public sealed class MeetingController
         endTimer = null;
         endWatch = null;
         listen.Stop();
-        var id = SessionId;
+        var id = SessionId!;
         lock (gate) SessionId = null;
         paused = false;
-        store.End(at, listen.ElapsedSeconds);
-        var audio = StopRecording();
-        if (id != null && store.Get(id) != null)
-        {
-            var autoCloud = settings.AiMode == AiEngineMode.CloudApi && settings.AutoCliNotesOnEnd;
-            notes.Finish(generateFinal: autoCloud);
-            if (autoCloud) namer?.Guess(id, force: true);
-        }
+        var pending = pendingRecording;
+        pendingRecording = null;
+        var audio = CloseChannels(pending);
+        var keep = KeepsRecording && signal.Any(s => s.HasAudio);
+        var status = !KeepsRecording ? RecordingStatus.NotRequested : recordingFailed ? RecordingStatus.Failed
+            : keep ? RecordingStatus.Saving : RecordingStatus.Empty;
+        KeepsRecording = false;
+        lock (recordingGate) { lastEndedId = id; lastRecordingStatus = status; }
+        store.End(at, listen.ElapsedSeconds, keepAudio: keep);
+        var session = store.Get(id);
+        var autoCloud = session?.HasContent == true && settings.AiMode == AiEngineMode.CloudApi && settings.AutoCliNotesOnEnd;
+        notes.Finish(generateFinal: autoCloud);
+        if (autoCloud && settings.CanGuessSpeakerNames) namer?.Guess(id, force: true);
         Log.Debug($"meeting: ended {id}");
-        if (id != null && audio.Any(a => a != null))
+        RecordingCompletion = Task.CompletedTask;
+        RecordingStatusChanged?.Invoke(id, status);
+        if (pending != null)
         {
-            // A new meeting may start before the background mix/check begins.
-            var mic = new HashSet<string>(micLines);
-            _ = Task.Run(() => PostProcessRecording(id, audio, mic));
+            if (session == null || !audio.Any(a => a != null)) pending.Release(status != RecordingStatus.Failed);
+            else
+            {
+                // Snapshot consent and channel membership; neither belongs to the next meeting.
+                var mic = new HashSet<string>(micLines);
+                RecordingCompletion = Task.Run(() => PostProcessRecording(id, pending, status, audio, mic));
+            }
         }
         SubtitleChanged?.Invoke(new Subtitle("", "", false));
         StateChanged?.Invoke();
@@ -203,26 +230,37 @@ public sealed class MeetingController
 
     private void StartRecording(string id)
     {
+        KeepsRecording = settings.SaveMeetingAudio;
+        recordingFailed = false;
+        Array.Clear(signal);
         var wantRedo = Redo != null && settings.RedoSpeakers && settings.SpeakerVoices;
-        if (!wantRedo && !settings.SaveMeetingAudio) return;
+        if (!wantRedo && !KeepsRecording) return;
         try
         {
-            Directory.CreateDirectory(Paths.Recordings);
+            var kind = KeepsRecording ? PendingRecording.Keep : PendingRecording.Review;
+            pendingRecording = PendingRecording.Claim(store.RecordingDirectory, id, kind);
+            if (pendingRecording == null || pendingRecording.Cancelled) throw new IOException();
+            Directory.CreateDirectory(Path.Combine(store.RecordingDirectory, kind));
             lock (recordingGate)
                 for (var ch = 0; ch < 2; ch++)
                 {
-                    recordingPath[ch] = Path.Combine(Paths.Recordings, id + (ch == 0 ? ".wav" : "-mic.wav"));
-                    recording[ch] = new NAudio.Wave.WaveFileWriter(recordingPath[ch], new NAudio.Wave.WaveFormat(Recognizer.SampleRate, 16, 1));
+                    // Same-second reuse must not truncate a previous recording waiting for retry.
+                    var file = new FileStream(pendingRecording.Channels[ch], FileMode.CreateNew, FileAccess.Write, FileShare.Read);
+                    try { recording[ch] = new WaveFileWriter(file, new WaveFormat(Recognizer.SampleRate, 16, 1)); }
+                    catch { file.Dispose(); throw; }
                 }
         }
         catch (Exception e)
         {
-            Log.Debug($"meeting: can't keep the recording {e.Message}");
-            lock (recordingGate) for (var ch = 0; ch < 2; ch++) { recording[ch]?.Dispose(); recording[ch] = null; }
+            recordingFailed = true;
+            Log.Debug($"meeting: can't keep the recording {e.GetType().Name}");
+            CloseChannels(pendingRecording);
+            pendingRecording?.Release(false);
+            pendingRecording = null;
         }
     }
 
-    private void Record(int channel, float[] chunk)
+    internal void Record(int channel, float[] chunk)
     {
         lock (recordingGate)
         {
@@ -234,23 +272,25 @@ public sealed class MeetingController
                 bytes[2 * i] = (byte)v;
                 bytes[2 * i + 1] = (byte)(v >> 8);
             }
-            writer.Write(bytes, 0, bytes.Length);
-            // Flush PCM buffers to disk every 5 s so a crash or power cut keeps the recording intact.
-            var now = Environment.TickCount64;
-            if (now - lastRecordingFlushTicks >= 5000)
+            try
             {
+                writer.Write(bytes, 0, bytes.Length);
+                signal[channel].Add(bytes);
+                var now = Environment.TickCount64;
+                if (now - lastRecordingFlushTicks < 5000) return;
                 lastRecordingFlushTicks = now;
-                for (var ch = 0; ch < 2; ch++)
-                {
-                    try { recording[ch]?.Flush(); } catch { }
-                }
+                foreach (var current in recording) current?.Flush();
+            }
+            catch (Exception e)
+            {
+                // A disk error must not stop transcription or turn an incomplete recording into success.
+                if (!recordingFailed) Log.Debug($"meeting: recording write failed {e.GetType().Name}");
+                recordingFailed = true;
             }
         }
     }
 
-    /// Closes the recordings; per channel its path, or null when none was kept (or nothing was heard
-    /// there: an empty microphone file is deleted at once).
-    private string?[] StopRecording()
+    private string?[] CloseChannels(PendingRecording? pending)
     {
         lock (recordingGate)
         {
@@ -258,34 +298,36 @@ public sealed class MeetingController
             for (var ch = 0; ch < 2; ch++)
             {
                 if (recording[ch] is not { } writer) continue;
-                var empty = writer.Length == 0;
-                writer.Dispose();
                 recording[ch] = null;
-                if (empty) { try { File.Delete(recordingPath[ch]!); } catch { } }
-                else paths[ch] = recordingPath[ch];
+                if (writer.Length > 0) paths[ch] = pending?.Channels[ch];
+                try { writer.Dispose(); }
+                catch (Exception e)
+                {
+                    recordingFailed = true;
+                    Log.Debug($"meeting: recording close failed {e.GetType().Name}");
+                }
             }
             return paths;
         }
     }
 
-    /// Saves the compact playback M4A (when enabled), runs the after-meeting speaker check (when enabled),
-    /// and cleans up the temporary raw PCM recordings afterwards.
-    private void PostProcessRecording(string id, string?[] paths, HashSet<string> mic)
+    private void PostProcessRecording(string id, PendingRecording pending, RecordingStatus status, string?[] paths, HashSet<string> mic)
     {
-        var saved = false;
+        var clean = status is RecordingStatus.NotRequested or RecordingStatus.Empty;
         try
         {
-            if (settings.SaveMeetingAudio && store.Get(id) != null)
-                saved = MeetingAudioStore.SaveFromChannels(store, id, paths);
-            if (Redo != null && settings.RedoSpeakers && settings.SpeakerVoices)
+            if (status == RecordingStatus.Saving)
+            {
+                clean = MeetingAudioStore.SaveFromChannels(store, id, paths, pending);
+                var result = pending.Cancelled ? RecordingStatus.NotRequested
+                    : clean ? RecordingStatus.Saved : RecordingStatus.RetryPending;
+                lock (recordingGate) if (lastEndedId == id) lastRecordingStatus = result;
+                RecordingStatusChanged?.Invoke(id, result);
+            }
+            if (!pending.Cancelled && Redo != null && settings.RedoSpeakers && settings.SpeakerVoices)
                 RedoSpeakers(id, paths, mic);
         }
-        finally
-        {
-            foreach (var p in paths)
-                if (p != null) { try { if (File.Exists(p)) File.Delete(p); } catch { } }
-            if (saved) Log.Debug($"meeting: compact playback audio saved for {id}");
-        }
+        finally { pending.Release(clean); }
     }
 
     /// Who said what, checked again over the whole meeting, each channel against its own
@@ -382,10 +424,7 @@ public sealed class MeetingController
         {
             Log.Debug($"redo: failed {e.Message}");
         }
-        finally
-        {
-            try { File.Delete(path); } catch { }
-        }
+
     }
 
     private MeetingEndWatch.Config EndConfig() => new()
@@ -644,7 +683,7 @@ public sealed class MeetingController
         TranslateLine(id, lineId);
         if (CheckLine is { } check) _ = Check(check, id, lineId, seg.Text);
         // Once two voices are on show (and every 20 lines after), the AI may know their names.
-        if (voice != null) namer?.Guess(id);
+        if (voice != null && settings.CanGuessSpeakerNames) namer?.Guess(id);
     }
 
     /// Asks the AI check about a piece just heard; its corrections go into the line (wherever the

@@ -42,6 +42,8 @@ public partial class SettingsWindow : Window
         PropertyChangedEventManager.AddHandler(L.Instance, LanguageChanged, "Item[]");
 
         VoicesOn.IsChecked = s.SpeakerVoices;
+        GuessNamesOn.IsChecked = s.SpeakerNameGuessOn;
+        GuessNamesOn.IsEnabled = s.SpeakerVoices;
         RedoOn.IsChecked = s.RedoSpeakers;
         SaveAudioOn.IsChecked = s.SaveMeetingAudio;
         GlossaryOn.IsChecked = s.GlossaryOn;
@@ -69,10 +71,8 @@ public partial class SettingsWindow : Window
         model.Ai.Changed += () => Dispatcher.BeginInvoke(RenderKey);
         App.Updates.Changed += OnUpdatesChanged;
         Closed += (_, _) => App.Updates.Changed -= OnUpdatesChanged;
-        model.StateChanged += () =>
-        {
-            if (!TemplateDefaultBox.IsDropDownOpen) FillTemplates();
-        };
+        model.StateChanged += OnModelStateChanged;
+        Closed += (_, _) => model.StateChanged -= OnModelStateChanged;
         Activated += (_, _) => { _ = RefreshDevices(); RenderModels(); RenderUpdates(); };
         RenderAiModeUI();
         RenderProviders();
@@ -85,6 +85,19 @@ public partial class SettingsWindow : Window
     }
 
     public void SelectAiEngineTab() => Pages.SelectedItem = AiEngineTab;
+
+    private void OnModelStateChanged()
+    {
+        if (!TemplateDefaultBox.IsDropDownOpen) FillTemplates();
+        var wasLoading = loading;
+        loading = true;
+        try
+        {
+            Capturable.IsChecked = model.Settings.HideFromCaptures;
+            GuessNamesOn.IsEnabled = model.Settings.SpeakerVoices;
+        }
+        finally { loading = wasLoading; }
+    }
 
     private static void Fill(ComboBox box, (string Tag, string Text)[] items, string selected)
     {
@@ -142,6 +155,7 @@ public partial class SettingsWindow : Window
         var s = model.Settings;
         var oldCapturable = s.HideFromCaptures;
         s.SpeakerVoices = VoicesOn.IsChecked == true;
+        s.SpeakerNameGuessOn = GuessNamesOn.IsChecked == true;
         s.RedoSpeakers = RedoOn.IsChecked == true;
         s.SaveMeetingAudio = SaveAudioOn.IsChecked == true;
         s.GlossaryOn = GlossaryOn.IsChecked == true;
@@ -169,7 +183,7 @@ public partial class SettingsWindow : Window
         model.SaveSettings();
         if (speechLangChanged) model.UpdateSpeechLanguage();
         if (autoUpdateChanged) ((App)Application.Current).SyncAutoUpdateChecks();
-        if (oldCapturable != s.HideFromCaptures) ((App)Application.Current).SwitchDisplay();
+        if (oldCapturable != s.HideFromCaptures) ((App)Application.Current).SyncCapturable();
     }
 
     // MARK: Unified AI Engine Mode Switcher
@@ -180,6 +194,7 @@ public partial class SettingsWindow : Window
         model.Settings.AiMode = AiEngineMode.LocalCli;
         if (!string.IsNullOrWhiteSpace(model.Settings.CliNotesCommand))
             model.Settings.CliNotesEnabled = true;
+        model.Ai.Refresh();
         model.SaveSettings();
         RenderAiModeUI();
     }
@@ -665,14 +680,19 @@ public partial class SettingsWindow : Window
 
     private void CleanAllAudio_Click(object sender, RoutedEventArgs e)
     {
-        var (count, bytes) = MeetingAudioStore.StorageStats(model.Store);
+        var (count, bytes) = MeetingAudioStore.StorageStats(model.Store, out var ids);
         if (count == 0) return;
-        if (!Dialog.Confirm(this, "清理全部会议录音？",
-                $"将删除 {count} 场会议的原始录音，释放约 {MeetingAudioStore.FormatSize(bytes)} 磁盘空间。\n\n所有逐字稿、发言人标注和会议纪要都会完整保留。",
-                "确认清理录音", danger: true)) return;
-        var (deleted, freed) = MeetingAudioStore.DeleteAllAudio(model.Store);
+        if (!Dialog.Confirm(this, L.T("清理已保存的录音？"),
+                L.F("将删除 {0} 场会议的录音（约 {1}），保留文字记录。尚未生成回放的录音不在本次清理范围内。", count, MeetingAudioStore.FormatSize(bytes)),
+                L.T("确认清理录音"), danger: true, defaultCancel: true)) return;
+        var (deleted, freed) = MeetingAudioStore.DeleteAllAudio(model.Store, sessionIds: ids);
+        foreach (var id in ids)
+            if (model.Store.Get(id)?.HasAudio == false && !MeetingAudioStore.HasAudioFile(model.Store, id))
+                model.ForgetDeletedAudio(id);
         RenderModels();
-        model.Say($"已清理 {deleted} 场录音，释放 {MeetingAudioStore.FormatSize(freed)}（纪要与逐字稿已保留）");
+        model.Say(deleted == count
+            ? L.F("已清理 {0} 场录音，释放 {1}，保留文字记录。", deleted, MeetingAudioStore.FormatSize(freed))
+            : L.F("清理了 {0}/{1} 场录音。请检查文件占用或写入权限后重试。", deleted, count));
     }
 
     private void OpenData_Click(object sender, RoutedEventArgs e) => Native.Open(Paths.Roaming);

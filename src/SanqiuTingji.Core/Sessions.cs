@@ -10,12 +10,19 @@ public sealed class TranscriptLine
     public string Id { get; set; } = "";
     /// Seconds from the start of the session.
     public double T { get; set; }
+    // System.Text.Json otherwise retains three fresh strings on every loaded line.
+    // Share only known protocol constants, never intern a user's text or custom tags.
+    private string speaker = "them", srcLang = "auto", dstLang = "zh-CN";
     /// "them" (system audio) or "me" (microphone).
-    public string Speaker { get; set; } = "them";
+    public string Speaker { get => speaker; set => speaker = value switch { "them" => "them", "me" => "me", _ => value }; }
     public string Src { get; set; } = "";
     public string? Dst { get; set; }
-    public string SrcLang { get; set; } = "auto";
-    public string DstLang { get; set; } = "zh-CN";
+    public string SrcLang { get => srcLang; set => srcLang = LanguageTag(value); }
+    public string DstLang { get => dstLang; set => dstLang = LanguageTag(value); }
+    private static string LanguageTag(string value) => value switch
+    {
+        "auto" => "auto", "zh-CN" => "zh-CN", "zh" => "zh", "en" => "en", "ja" => "ja", "ko" => "ko", _ => value,
+    };
     public int? Voice { get; set; }
     /// Seconds from the start of the session at which the line ended (not in Cicada's format).
     public double? End { get; set; }
@@ -24,6 +31,16 @@ public sealed class TranscriptLine
     /// Original speech-recognition text saved before AI contextual polishing (null when untouched; enables 1-click restore).
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? RawSrc { get; set; }
+    /// Optional provenance; older records have neither field.
+    public TranscriptPolish.PolishStamp? Polish { get; set; }
+    public bool? ManuallyEdited { get; set; }
+
+    internal TranscriptLine Clone()
+    {
+        var copy = (TranscriptLine)MemberwiseClone();
+        copy.Fixes = Fixes?.Select(f => new LineFix { From = f.From, To = f.To }).ToList();
+        return copy;
+    }
 }
 
 /// A word the glossary corrected in a line: recognized as `From`, written `To`.
@@ -134,21 +151,48 @@ public static class Json
     };
 }
 
-/// One folder per meeting under %APPDATA%\SanqiuTingji\Sessions\<id>\session.json. Thread-safe; the
-/// live session is saved at most every 2 s.
+/// One folder per meeting under %APPDATA%\SanqiuTingji\Sessions\<id>\session.json.
 public sealed partial class SessionStore
 {
+    // All session.json writers (including notes/version transactions) and removals take
+    // saveWriter before gate. Live edits only take gate, never waiting for the file write.
+    private readonly object saveWriter = new();
     private readonly object gate = new();
     private readonly List<Session> sessions = [];
     private readonly string root;
+    private readonly Action<string, byte[]> writeTemporary;
     private Timer? saveTimer;
-    private readonly HashSet<string> dirty = [];
+    private readonly Dictionary<string, long> dirty = [];
+    private readonly HashSet<string> failedSaves = [];
+    private readonly HashSet<string> retryTargets = [];
+
+    /// A rejected draft belongs to its caller, not to the transcript. Keep its intended destination
+    /// when listening ends before the first successful note or recognized sentence.
+    public void RetainForRetry(string id, bool retain)
+    {
+        lock (gate)
+        {
+            if (retain && LiveId == id) retryTargets.Add(id);
+            else retryTargets.Remove(id);
+        }
+    }
+    private long nextRevision;
 
     public string? LiveId { get; private set; }
     public event Action? Changed;
+    /// Meeting id, once per run of failed saves. Rejected user-note drafts belong to the caller.
+    public event Action<string>? SaveFailed;
 
-    public SessionStore(string? rootFolder = null)
+    public bool HasUnsavedChanges { get { lock (gate) return dirty.Count != 0; } }
+    public bool HasPendingSave(string id) { lock (gate) return dirty.ContainsKey(id); }
+    /// Unlike a normal batching delay, this meeting has had a failed write and is still pending.
+    public bool HasFailedSave(string id) { lock (gate) return failedSaves.Contains(id); }
+
+    public SessionStore(string? rootFolder = null) : this(rootFolder, File.WriteAllBytes) { }
+
+    internal SessionStore(string? rootFolder, Action<string, byte[]> writeTemporary)
     {
+        this.writeTemporary = writeTemporary;
         root = rootFolder ?? Paths.Sessions;
         Directory.CreateDirectory(root);
         Load();
@@ -182,14 +226,31 @@ public sealed partial class SessionStore
 
     private void LoadAll()
     {
-        foreach (var dir in Directory.EnumerateDirectories(root))
+        var folders = Directory.GetDirectories(root);
+        var loaded = new Session?[folders.Length];
+        // Bound concurrent reads, including on machines with many cores. Keep directory
+        // order for meetings with matching timestamps and publish only after all readers finish.
+        var workers = folders.Length >= 16 ? Math.Min(2, Environment.ProcessorCount) : 1;
+        Parallel.For(0, folders.Length, new ParallelOptions { MaxDegreeOfParallelism = workers }, i =>
         {
+            var dir = folders[i];
             try
             {
                 var file = Path.Combine(dir, "session.json");
-                if (!File.Exists(file)) continue;
-                var s = JsonSerializer.Deserialize<Session>(File.ReadAllText(file), Json.Options);
-                if (s == null) continue;
+                if (!File.Exists(file)) return;
+                // Most files are UTF-8. Avoid materialising a whole UTF-16 string and then
+                // transcoding it back to UTF-8 for System.Text.Json. Keep older BOM encodings.
+                using var stream = File.OpenRead(file);
+                var first = stream.ReadByte();
+                stream.Position = 0;
+                Session? s;
+                if (first is 0xFF or 0xFE or 0)
+                {
+                    using var reader = new StreamReader(stream, detectEncodingFromByteOrderMarks: true);
+                    s = JsonSerializer.Deserialize<Session>(reader.ReadToEnd(), Json.Options);
+                }
+                else s = JsonSerializer.Deserialize<Session>(stream, Json.Options);
+                if (s == null) return;
                 if (s.CreatedAt == null)
                 {
                     // Legacy sessions saved before CreatedAt existed: recover when they were added
@@ -199,13 +260,14 @@ public sealed partial class SessionStore
                         s.CreatedAt = dirCreated;
                 }
                 s.EndedAt ??= s.Lines.Count > 0 ? s.StartedAt.AddSeconds(s.Lines[^1].T + 5) : s.StartedAt;
-                sessions.Add(s);
+                loaded[i] = s;
             }
             catch (Exception e)
             {
                 Log.Debug($"store: could not read {Path.GetFileName(dir)}: {e.GetType().Name}");
             }
-        }
+        });
+        sessions.AddRange(loaded.OfType<Session>());
         sessions.Sort((a, b) => b.StartedAt.CompareTo(a.StartedAt));
     }
 
@@ -219,49 +281,65 @@ public sealed partial class SessionStore
             StartedAt = now,
             CreatedAt = now,
         };
-        lock (gate)
+        lock (saveWriter)
         {
-            // Two meetings in one second: keep ids unique.
-            while (sessions.Any(x => x.Id == s.Id)) s.Id += "b";
-            sessions.Insert(0, s);
-            LiveId = s.Id;
+            // Don't reuse a just-removed id until its folder has been cleared.
+            lock (gate)
+                while (sessions.Any(x => x.Id == s.Id)) s.Id += "b";
+            Directory.CreateDirectory(Folder(s.Id));
+            lock (gate)
+            {
+                sessions.Insert(0, s);
+                LiveId = s.Id;
+            }
         }
-        Directory.CreateDirectory(Folder(s.Id));
         Changed?.Invoke();
         return s;
     }
 
     /// `at`: when the meeting really ended, for one that ended by itself after a hang-up or silence.
-    public void End(DateTime? at = null, double? recordedSeconds = null)
+    /// `keepAudio` retains a textless meeting; the recorder sets HasAudio after committing the audio.
+    public void End(DateTime? at = null, double? recordedSeconds = null, bool keepAudio = false)
     {
-        string? id;
-        lock (gate)
+        string id;
+        bool discard;
+        var notifyFailure = false;
+        lock (saveWriter)
         {
-            id = LiveId;
-            LiveId = null;
-            var s = id == null ? null : sessions.FirstOrDefault(x => x.Id == id);
-            if (s == null) return;
-            var now = DateTime.UtcNow;
-            s.RecordedSeconds = recordedSeconds;
-            s.EndedAt = at is { } a ? new DateTime(Math.Min(now.Ticks, Math.Max(s.StartedAt.Ticks, a.ToUniversalTime().Ticks)), DateTimeKind.Utc) : now;
-            if (!s.HasContent)
+            lock (gate)
             {
-                // Nothing was said or jotted: don't keep an empty meeting around.
-                sessions.Remove(s);
-                try { Directory.Delete(Folder(s.Id), true); } catch { }
-                id = null;
-                try { RemoveOrganization(s.Id); }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+                if (LiveId is not { } live) return;
+                id = live;
+                LiveId = null;
+                var s = sessions.FirstOrDefault(x => x.Id == id);
+                if (s == null) return;
+                var now = DateTime.UtcNow;
+                s.RecordedSeconds = recordedSeconds;
+                s.EndedAt = at is { } a ? new DateTime(Math.Min(now.Ticks, Math.Max(s.StartedAt.Ticks, a.ToUniversalTime().Ticks)), DateTimeKind.Utc) : now;
+                var awaitingRetry = retryTargets.Remove(id);
+                discard = !s.HasContent && !keepAudio && !awaitingRetry;
+                if (discard)
                 {
-                    // Ending capture must still notify listeners if sidecar cleanup needs a retry.
-                    Log.Debug($"store: organization cleanup failed {error.GetType().Name}");
+                    RemoveSessionLocked(id);
+                    try { RemoveOrganization(id); }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+                    {
+                        // Ending capture must still notify listeners if sidecar cleanup needs a retry.
+                        Log.Debug($"store: organization cleanup failed {error.GetType().Name}");
+                    }
                 }
             }
+            if (discard)
+            {
+                try { Directory.Delete(Folder(id), true); } catch { }
+            }
+            else TrySaveLocked(id, onlyPending: false, out notifyFailure, out _);
         }
-        if (id != null) SaveNow(id);
+        if (notifyFailure) SaveFailed?.Invoke(id);
         Changed?.Invoke();
     }
 
+    /// Run only the in-memory change in the callback; call any disk writers after Mutate returns.
     public void Mutate(string id, Action<Session> change)
     {
         lock (gate)
@@ -269,9 +347,9 @@ public sealed partial class SessionStore
             var s = sessions.FirstOrDefault(x => x.Id == id);
             if (s == null) return;
             change(s);
-            dirty.Add(id);
+            dirty[id] = ++nextRevision;
+            ScheduleSaveLocked();
         }
-        ScheduleSave();
         Changed?.Invoke();
     }
 
@@ -307,88 +385,106 @@ public sealed partial class SessionStore
         lock (gate) return sessions.FirstOrDefault(s => s.Id == id)?.UserNotes?.Select(n => n.Clone()).ToList() ?? [];
     }
 
-    /// Appends a user note and persists immediately so manual input is never lost.
+    /// Returns a copy only after the note is on disk. On failure the caller retains the draft.
     public UserNote? AddUserNote(string id, string text, double? atSeconds = null)
     {
         var trimmed = text?.Trim() ?? "";
         if (trimmed.Length == 0) return null;
-        double? t = atSeconds is { } sec && double.IsFinite(sec) && sec >= 0 ? Math.Round(sec, 2) : null;
-        UserNote? added = null;
-        lock (gate)
+        var note = new UserNote
         {
-            var s = sessions.FirstOrDefault(x => x.Id == id);
-            if (s == null) return null;
-            s.UserNotes ??= [];
-            var note = new UserNote
-            {
-                Id = Guid.NewGuid().ToString("N")[..8],
-                T = t,
-                Text = trimmed,
-                CreatedAt = DateTime.UtcNow,
-            };
-            s.UserNotes.Add(note);
-            added = note.Clone();
-        }
-        SaveNow(id);
-        Changed?.Invoke();
-        return added;
+            Id = Guid.NewGuid().ToString("N")[..8],
+            T = atSeconds is { } sec && double.IsFinite(sec) && sec >= 0 ? Math.Round(sec, 2) : null,
+            Text = trimmed,
+            CreatedAt = DateTime.UtcNow,
+        };
+        return TryEditUserNotes(id, notes => { notes.Add(note); return NoteEdit.Changed; }) ? note.Clone() : null;
     }
 
     public bool UpdateUserNote(string id, string noteId, string text)
     {
         var trimmed = text?.Trim() ?? "";
         if (trimmed.Length == 0) return false;
-        var updated = false;
-        lock (gate)
+        return TryEditUserNotes(id, notes =>
         {
-            var note = sessions.FirstOrDefault(x => x.Id == id)?.UserNotes?.FirstOrDefault(n => n.Id == noteId);
-            if (note == null) return false;
-            if (note.Text == trimmed) return true;
+            if (string.IsNullOrWhiteSpace(noteId) || notes.Count(n => n.Id == noteId) != 1) return NoteEdit.Missing;
+            var note = notes.First(n => n.Id == noteId);
+            if (note.Text == trimmed) return NoteEdit.Unchanged;
             note.Text = trimmed;
             note.UpdatedAt = DateTime.UtcNow;
-            updated = true;
-        }
-        if (updated)
-        {
-            SaveNow(id);
-            Changed?.Invoke();
-        }
-        return updated;
+            return NoteEdit.Changed;
+        });
     }
 
-    public bool DeleteUserNote(string id, string noteId)
+    public bool DeleteUserNote(string id, string noteId) => TryEditUserNotes(id, notes =>
     {
-        var removed = false;
-        lock (gate)
+        if (string.IsNullOrWhiteSpace(noteId) || notes.Count(n => n.Id == noteId) != 1) return NoteEdit.Missing;
+        notes.RemoveAt(notes.FindIndex(n => n.Id == noteId));
+        return NoteEdit.Changed;
+    });
+
+    private enum NoteEdit { Missing, Unchanged, Changed }
+
+    private bool TryEditUserNotes(string id, Func<List<UserNote>, NoteEdit> edit)
+    {
+        lock (saveWriter)
         {
-            var s = sessions.FirstOrDefault(x => x.Id == id);
-            if (s?.UserNotes == null) return false;
-            removed = s.UserNotes.RemoveAll(n => n.Id == noteId) > 0;
-            if (removed && s.UserNotes.Count == 0) s.UserNotes = null;
+            try
+            {
+                byte[] json;
+                long revision;
+                List<UserNote>? original, updated;
+                lock (gate)
+                {
+                    var draft = SnapshotLocked(id);
+                    if (draft == null) return false;
+                    original = draft.UserNotes;
+                    var notes = original?.Select(n => n.Clone()).ToList() ?? [];
+                    var result = edit(notes);
+                    if (result != NoteEdit.Changed) return result == NoteEdit.Unchanged;
+                    draft.UserNotes = updated = notes.Count > 0 ? notes : null;
+                    revision = dirty.GetValueOrDefault(id);
+                    // Lines and generated notes in SnapshotLocked may still be edited in place.
+                    json = JsonSerializer.SerializeToUtf8Bytes(draft, Json.Options);
+                }
+
+                bool Commit(string pending, string file)
+                {
+                    lock (gate)
+                    {
+                        var current = sessions.First(s => s.Id == id);
+                        // A generic Mutate may have changed the notes too. Never replace that edit
+                        // with the stale draft; unrelated live edits remain pending for the next save.
+                        if (dirty.GetValueOrDefault(id) != revision && !SameNotes(original, current.UserNotes))
+                            return false;
+                        File.Move(pending, file, true);
+                        current.UserNotes = updated;
+                        AcknowledgeLocked(id, revision);
+                        return true;
+                    }
+                }
+                if (!WriteSessionFile(id, json, Commit)) return false;
+            }
+            catch (Exception e)
+            {
+                Log.Debug($"store: user note commit failed {e.GetType().Name}");
+                return false;
+            }
         }
-        if (removed)
-        {
-            SaveNow(id);
-            Changed?.Invoke();
-        }
-        return removed;
+        Changed?.Invoke();
+        return true;
+    }
+
+    private static bool SameNotes(List<UserNote>? a, List<UserNote>? b)
+    {
+        static (string, double?, string, DateTime, DateTime?) Fields(UserNote n) =>
+            (n.Id, n.T, n.Text, n.CreatedAt, n.UpdatedAt);
+        return (a ?? []).Select(Fields).SequenceEqual((b ?? []).Select(Fields));
     }
 
     /// A snapshot of a meeting safe to read on any thread (lines and user notes copied).
     public Session? Snapshot(string id)
     {
-        lock (gate)
-        {
-            var s = sessions.FirstOrDefault(x => x.Id == id);
-            return s == null ? null : new Session
-            {
-                Id = s.Id, Title = s.Title, StartedAt = s.StartedAt, EndedAt = s.EndedAt, CreatedAt = s.CreatedAt, Lines = s.Lines.ToList(),
-                UserNotes = s.UserNotes is { Count: > 0 } un ? un.Select(n => n.Clone()).ToList() : null,
-                RecordedSeconds = s.RecordedSeconds, HasAudio = s.HasAudio, Notes = s.Notes, Renamed = s.Renamed, TemplateId = s.TemplateId,
-                VoiceNames = s.VoiceNames == null ? null : new(s.VoiceNames),
-                VoiceGuesses = s.VoiceGuesses == null ? null : new(s.VoiceGuesses),
-            };
-        }
+        lock (gate) return SnapshotLocked(id);
     }
 
     public void Delete(string id)
@@ -396,59 +492,70 @@ public sealed partial class SessionStore
         var removed = false;
         try
         {
-            lock (gate)
+            lock (saveWriter)
             {
-                RequireSession(id);
-                if (LiveId == id) throw new InvalidOperationException("The live meeting cannot be deleted.");
-                // Resolve the known meeting before touching any path or sidecar entry.
-                var folder = Folder(id);
-                if (Directory.Exists(folder)) Directory.Delete(folder, true);
-                sessions.RemoveAll(s => s.Id == id);
-                dirty.Remove(id);
-                removed = true;
-                RemoveOrganization(id);
+                lock (gate)
+                {
+                    RequireSession(id);
+                    if (LiveId == id) throw new InvalidOperationException("The live meeting cannot be deleted.");
+                    // Audio publication also renames a file under gate (Mutate). Keep removal
+                    // atomic with that rename, and leave the meeting alone if deletion fails.
+                    // Fail before removing the session if its pending WAV could come back on restart.
+                    DiscardPendingRecording(id);
+                    var folder = Folder(id);
+                    if (Directory.Exists(folder)) Directory.Delete(folder, true);
+                    RemoveSessionLocked(id);
+                    removed = true;
+                }
+                lock (gate) RemoveOrganization(id);
             }
         }
         finally
         {
-            if (removed)
-            {
-                lock (saveWriter) ClearVersionCache(id);
-                Changed?.Invoke();
-            }
+            if (removed) Changed?.Invoke();
         }
     }
 
-    private void ScheduleSave()
+    private void RemoveSessionLocked(string id)
     {
-        lock (gate)
+        sessions.RemoveAll(s => s.Id == id);
+        dirty.Remove(id);
+        failedSaves.Remove(id);
+        ClearVersionCache(id);
+    }
+
+    // The first edit starts the clock. Neither a stream of later edits nor a failed
+    // explicit save can postpone that deadline. At most one timer flush is in flight.
+    private void ScheduleSaveLocked() =>
+        saveTimer ??= new Timer(_ => AutoSave(), null, 2000, Timeout.Infinite);
+
+    private void AutoSave()
+    {
+        try { Flush(); }
+        finally
         {
-            saveTimer ??= new Timer(_ => Flush(), null, Timeout.Infinite, Timeout.Infinite);
-            saveTimer.Change(2000, Timeout.Infinite);
+            lock (gate)
+            {
+                saveTimer!.Dispose();
+                saveTimer = null;
+                if (dirty.Count != 0) ScheduleSaveLocked();
+            }
         }
     }
 
     public void Flush()
     {
         string[] ids;
-        lock (gate)
-        {
-            ids = dirty.ToArray();
-            dirty.Clear();
-        }
-        foreach (var id in ids) SaveNow(id);
+        lock (gate) ids = dirty.Keys.ToArray();
+        foreach (var id in ids) TrySave(id, onlyPending: true);
     }
-
-    // Serialize disk writers so a timer flush started before a manual generation cannot
-    // overwrite the result after the UI has acknowledged it as saved.
-    private readonly object saveWriter = new();
 
     public bool TryCommitNotes(string id, MeetingNotes notes, CancellationToken ct)
     {
         lock (saveWriter)
         {
             ct.ThrowIfCancellationRequested();
-            var snapshot = Snapshot(id);
+            var snapshot = SnapshotForGeneration(id);
             if (snapshot == null) return false;
             snapshot.Notes = notes;
             var file = Path.Combine(Folder(id), "session.json");
@@ -465,7 +572,7 @@ public sealed partial class SessionStore
                     current.Notes = notes;
                     // Keep concurrent unrelated edits dirty: their scheduled save uses the new notes.
                 }
-                SyncActiveNotesVersionLocked(id);
+                SyncActiveNotesVersionLocked(id, preserveSource: false);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
@@ -478,33 +585,75 @@ public sealed partial class SessionStore
         return true;
     }
 
-    public void SaveNow(string id)
+    public void SaveNow(string id) => TrySaveNow(id);
+
+    /// True if this snapshot reached disk. Newer edits may still be pending.
+    public bool TrySaveNow(string id) => TrySave(id, onlyPending: false);
+
+    private bool TrySave(string id, bool onlyPending)
     {
-        lock (saveWriter) SaveNowCore(id);
+        bool saved, notifyFailure, recovered;
+        lock (saveWriter) saved = TrySaveLocked(id, onlyPending, out notifyFailure, out recovered);
+        if (notifyFailure) SaveFailed?.Invoke(id);
+        if (recovered) Changed?.Invoke();
+        return saved;
     }
 
-    private void SaveNowCore(string id)
+    private bool TrySaveLocked(string id, bool onlyPending, out bool notifyFailure, out bool recovered)
     {
-        string json;
-        lock (gate)
-        {
-            var s = sessions.FirstOrDefault(x => x.Id == id);
-            if (s == null) return;
-            json = JsonSerializer.Serialize(s, Json.Options);
-            dirty.Remove(id);
-        }
+        notifyFailure = recovered = false;
         try
         {
-            Directory.CreateDirectory(Folder(id));
-            var file = Path.Combine(Folder(id), "session.json");
-            // Write then swap, so a crash mid-save never leaves half a file.
-            File.WriteAllText(file + ".tmp", json);
-            File.Move(file + ".tmp", file, true);
+            byte[] json;
+            long revision;
+            lock (gate)
+            {
+                // A manual commit or deletion may have overtaken a queued timer flush.
+                if (onlyPending && !dirty.ContainsKey(id)) return false;
+                var s = sessions.FirstOrDefault(x => x.Id == id);
+                if (s == null) return false;
+                if (!dirty.TryGetValue(id, out revision)) dirty[id] = revision = ++nextRevision;
+                json = JsonSerializer.SerializeToUtf8Bytes(s, Json.Options);
+            }
+            WriteSessionFile(id, json);
+            lock (gate) recovered = AcknowledgeLocked(id, revision);
+            return true;
         }
         catch (Exception e)
         {
-            Log.Debug($"store: save failed {e.GetType().Name}");
+            lock (gate)
+            {
+                notifyFailure = failedSaves.Add(id);
+                ScheduleSaveLocked();
+            }
+            if (notifyFailure) Log.Debug($"store: save failed {e.GetType().Name}");
+            return false;
         }
+    }
+
+    private bool AcknowledgeLocked(string id, long revision)
+    {
+        if (dirty.GetValueOrDefault(id) != revision) return false;
+        dirty.Remove(id);
+        return failedSaves.Remove(id);
+    }
+
+    // Caller holds saveWriter, not gate. Only a user-note transaction needs to guard
+    // the final rename together with publication of that single field in memory.
+    private bool WriteSessionFile(string id, byte[] json, Func<string, string, bool>? commit = null)
+    {
+        var folder = Folder(id);
+        Directory.CreateDirectory(folder);
+        var file = Path.Combine(folder, "session.json");
+        var pending = file + ".tmp";
+        try
+        {
+            writeTemporary(pending, json);
+            if (commit != null) return commit(pending, file);
+            File.Move(pending, file, true);
+            return true;
+        }
+        finally { TryDeleteQuietly(pending); }
     }
 }
 

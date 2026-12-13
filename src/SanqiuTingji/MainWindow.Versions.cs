@@ -88,14 +88,13 @@ public partial class MainWindow
         return isPreview && viewing?.Id == newId && active != null;
     }
 
-    private void RenderVersionChrome(Session session, NotesVersionState state, NoteVersion? viewing, NoteVersion? active, bool isPreview, bool busy)
+    private void RenderVersionChrome(Session session, NotesVersionState state, NoteVersion? viewing, NoteVersion? active, bool isPreview, bool busy, NoteSourceCheck? check = null)
     {
         currentVersionState = state;
         var count = state.Versions.Count;
         var toolbarWidth = HeaderToolbar.ActualWidth;
         var narrow = toolbarWidth > 0 && toolbarWidth < 760;
-        var transcriptHash = SessionStore.ComputeSourceHash(session.Lines, session.UserNotes);
-        var hasUserNotes = session.UserNotes is { Count: > 0 };
+        var source = viewing?.GetSourceStatus(check ?? new NoteSourceCheck(session)) ?? NoteSourceStatus.Current;
         var newVerId = newVersionBannerBySession.GetValueOrDefault(session.Id);
         if (newVerId != null && (state.Find(newVerId) == null || newVerId == active?.Id))
         {
@@ -129,8 +128,7 @@ public partial class MainWindow
         {
             VersionBar.Visibility = Visibility.Collapsed;
             SingleVersionStrip.Visibility = Visibility.Visible;
-            var stale = viewing.IsTranscriptStale(transcriptHash);
-            var sig = $"1|{viewing.Id}|{viewing.Label}|{viewing.TemplateName}|{viewing.EngineLabel}|{viewing.CreatedAt.Ticks}|{viewing.DurationMs}|{viewing.UserNoteCount}|{stale}|{hasUserNotes}";
+            var sig = $"1|{viewing.Id}|{viewing.Label}|{viewing.TemplateName}|{viewing.EngineLabel}|{viewing.CreatedAt.Ticks}|{viewing.DurationMs}|{viewing.UserNoteCount}|{source}";
             if (sig != versionBarSignature)
             {
                 versionBarSignature = sig;
@@ -164,12 +162,13 @@ public partial class MainWindow
                     VerticalAlignment = VerticalAlignment.Center,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                 });
-                if (stale)
+                if (source != NoteSourceStatus.Current)
                 {
-                    var badge = NotesCompareWindow.BuildStaleBadge(hasUserNotes);
+                    var badge = NotesCompareWindow.BuildSourceBadge(source);
                     badge.Margin = new Thickness(8, 0, 0, 0);
                     badge.VerticalAlignment = VerticalAlignment.Center;
-                    SingleVersionLeft.Children.Add(badge);
+                    DockPanel.SetDock(badge, Dock.Right);
+                    SingleVersionLeft.Children.Insert(0, badge); // Reserve space; trim the metadata instead.
                 }
             }
             SingleVersionRightHint.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
@@ -183,14 +182,16 @@ public partial class MainWindow
         SingleVersionStrip.Visibility = Visibility.Collapsed;
         VersionBar.Visibility = Visibility.Visible;
 
-        var collapse = count >= 5 || narrow;
+        var collapse = count >= 5 || narrow || (source != NoteSourceStatus.Current && count >= 3);
         var widthBucket = toolbarWidth <= 0 ? 1000 : (int)(toolbarWidth / 40) * 40;
         var barSig = string.Join("|",
-            count, collapse, widthBucket, active.Id, viewing.Id, newVerId ?? "", busy, showNewBanner,
+            count, collapse, widthBucket, source, active.Id, viewing.Id, newVerId ?? "", busy, showNewBanner,
             string.Join(";", state.Versions.Select(v => $"{v.Id}:{v.Seq}:{v.Label}:{v.TemplateName}:{v.EngineLabel}")));
         if (barSig != versionBarSignature)
         {
             versionBarSignature = barSig;
+            VersionSourceBadge.Visibility = source == NoteSourceStatus.Current ? Visibility.Collapsed : Visibility.Visible;
+            VersionSourceBadge.Content = source == NoteSourceStatus.Current ? null : NotesCompareWindow.BuildSourceBadge(source);
             VersionChipsHost.Children.Clear();
             if (collapse)
             {
@@ -213,10 +214,9 @@ public partial class MainWindow
 
         // Single banner priority (never stack multiple banners below VersionBar):
         // 1. 1A newly generated banner  >  2. same-template duplicate guard  >  3. subtle preview notice
-        var staleViewing = viewing.IsTranscriptStale(transcriptHash);
         var bannerSig = showNewBanner ? $"new|{viewing.Id}|{active.Id}|{busy}"
             : showHintBanner ? $"hint|{hintVer!.Id}|{hintVer.Label}"
-            : showPreviewBanner ? $"prev|{viewing.Id}|{active.Id}|{staleViewing}"
+            : showPreviewBanner ? $"prev|{viewing.Id}|{active.Id}"
             : "none";
 
         if (bannerSig != activeBannerSignature)
@@ -238,7 +238,7 @@ public partial class MainWindow
             }
             else if (showPreviewBanner)
             {
-                var banner = BuildPreviewNoticeBanner(session.Id, viewing, active, staleViewing, hasUserNotes);
+                var banner = BuildPreviewNoticeBanner(session.Id, viewing, active);
                 VersionActionBannerHost.Content = banner;
                 VersionActionBannerHost.Visibility = Visibility.Visible;
                 Motion.FadeIn(banner, ms: 150);
@@ -672,7 +672,7 @@ public partial class MainWindow
         };
     }
 
-    private Border BuildPreviewNoticeBanner(string sessionId, NoteVersion viewing, NoteVersion active, bool stale, bool hasUserNotes)
+    private Border BuildPreviewNoticeBanner(string sessionId, NoteVersion viewing, NoteVersion active)
     {
         var dock = new DockPanel { LastChildFill = true };
         var backBtn = new Button
@@ -700,13 +700,6 @@ public partial class MainWindow
             TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center,
         });
-        if (stale)
-        {
-            var badge = NotesCompareWindow.BuildStaleBadge(hasUserNotes);
-            badge.Margin = new Thickness(7, 0, 0, 0);
-            badge.VerticalAlignment = VerticalAlignment.Center;
-            left.Children.Add(badge);
-        }
         dock.Children.Add(left);
 
         var layer = new Grid();

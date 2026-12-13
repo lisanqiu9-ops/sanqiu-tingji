@@ -331,8 +331,13 @@ public partial class SetupWindow : Window
             p = Chosen.Create();
             s.Providers.Add(p);
         }
-        if (k.Length > 0) AIKey.Save(p.Id, k);
+        if (k.Length > 0 && !AIKey.Save(p.Id, k))
+        {
+            UiText.Set(KeyText, "Text", () => L.T("保存失败，请检查数据目录的写入权限后重试。"));
+            return;
+        }
         s.ActiveProviderId = p.Id;
+        s.AiMode = AiEngineMode.CloudApi;
         model.SaveSettings();
         KeyBox.Clear();
         KeyBtn.IsEnabled = false;

@@ -24,6 +24,8 @@ public sealed class MeetingNotes
     public int? UsedUserNotes { get; set; }
     public DateTime? UpdatedAt { get; set; }
     public bool Final { get; set; }
+    // Runtime-only: a historic session missing Final must not be mistaken for our temporary draft.
+    [System.Text.Json.Serialization.JsonIgnore] internal bool IsLiveDraft { get; set; }
 
     [System.Text.Json.Serialization.JsonIgnore]
     public bool IsEmpty => Summary.Length == 0 && Topics.Count == 0 && (Sections?.All(s => s.Items.Count == 0) ?? true);
@@ -115,7 +117,8 @@ public static class NotesPrompt
         localStart.AddSeconds(seconds).ToString("HH:mm", CultureInfo.InvariantCulture);
 
     /// Formats user notes with stable 1-based N# ids (preserving original ids when sliced for long-meeting chunks).
-    public static string FormatUserNotes(IReadOnlyList<UserNote>? userNotes, IEnumerable<int>? oneBasedIndices = null, int maxChars = int.MaxValue)
+    public static string FormatUserNotes(IReadOnlyList<UserNote>? userNotes, IEnumerable<int>? oneBasedIndices = null,
+        int maxChars = int.MaxValue, Action<int>? onUserNote = null)
     {
         if (userNotes == null || userNotes.Count == 0 || maxChars <= 0) return "";
         var sb = new StringBuilder();
@@ -132,11 +135,18 @@ public static class NotesPrompt
             if (sb.Length > 0 && sb.Length + 1 + entry.Length > maxChars) break;
             if (sb.Length == 0 && entry.Length > maxChars)
             {
-                if (maxChars > 16) sb.Append(entry[..(maxChars - 1)]).Append('…');
+                if (maxChars > 16)
+                {
+                    var cut = maxChars - 1;
+                    if (char.IsHighSurrogate(entry[cut - 1])) cut--;
+                    sb.Append(entry.AsSpan(0, cut)).Append('…');
+                    if (cut > entry.Length - normalized.Length) onUserNote?.Invoke(num);
+                }
                 break;
             }
             if (sb.Length > 0) sb.Append('\n');
             sb.Append(entry);
+            onUserNote?.Invoke(num);
         }
         return sb.ToString();
     }
@@ -144,7 +154,7 @@ public static class NotesPrompt
     public static string Build(MeetingNotes notes, IReadOnlyList<TranscriptLine> lines, int from, string language, bool final,
         IReadOnlyDictionary<int, string>? names = null, NoteTemplate? template = null, DateTime? meetingStart = null, string? transcript = null,
         IReadOnlyDictionary<string, int>? numbers = null, CancellationToken ct = default,
-        IReadOnlyList<UserNote>? userNotes = null, string? userNotesOverride = null)
+        IReadOnlyList<UserNote>? userNotes = null, string? userNotesOverride = null, Action<int>? onUserNote = null)
     {
         template ??= NoteTemplates.BuiltIn[0];
         var start = (meetingStart ?? DateTime.Now).ToLocalTime();
@@ -175,7 +185,7 @@ public static class NotesPrompt
             if (template.Terms) compact["terms"] = JsonSerializer.SerializeToNode(notes.Terms, Json.Options);
             current = compact.ToJsonString(Json.Options);
         }
-        var formattedUserNotes = userNotesOverride ?? FormatUserNotes(userNotes);
+        var formattedUserNotes = userNotesOverride ?? FormatUserNotes(userNotes, onUserNote: onUserNote);
         var hasUserNotes = !string.IsNullOrWhiteSpace(formattedUserNotes);
         var context = Math.Max(0, from - 2);
         var p = new StringBuilder();
@@ -293,7 +303,7 @@ public static class NotesPrompt
 
     /// Lenient: missing keys become empty, evidence ids are checked against the transcript (L#) and user notes (N#).
     public static MeetingNotes? Parse(string raw, IReadOnlyList<double> times, double startedAt, NoteTemplate? template = null,
-        IReadOnlyList<double?>? userNoteTimes = null)
+        IReadOnlyList<double?>? userNoteTimes = null, IReadOnlyList<bool>? includedUserNotes = null, bool unboundUserNotes = false)
     {
         template ??= NoteTemplates.BuiltIn[0];
         var a = raw.IndexOf('{');
@@ -323,11 +333,13 @@ public static class NotesPrompt
                 if (id.Length == 0) continue;
                 var first = id[0];
                 var isNote = first is 'N' or 'n';
-                var digits = new string(id.SkipWhile(c => !char.IsDigit(c)).ToArray());
-                if (!int.TryParse(digits, out var num) || num < 1) continue;
+                var digits = isNote ? id[1..] : new string(id.SkipWhile(c => !char.IsDigit(c)).ToArray());
+                if (!int.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out var num) || num < 1) continue;
                 if (isNote)
                 {
-                    if (userNoteTimes != null && num <= userNoteTimes.Count) noteSet.Add(num);
+                    if (unboundUserNotes || userNoteTimes != null && num <= userNoteTimes.Count
+                        && (includedUserNotes == null || num <= includedUserNotes.Count && includedUserNotes[num - 1]))
+                        noteSet.Add(num);
                 }
                 else if (num <= times.Count)
                 {
@@ -339,7 +351,7 @@ public static class NotesPrompt
         int Support(JsonNode? v)
         {
             var (l, u) = Evidence(v);
-            return l.Count + u.Count;
+            return l.Count + (unboundUserNotes ? 0 : u.Count);
         }
         double? Time(JsonNode? v)
         {
@@ -350,7 +362,7 @@ public static class NotesPrompt
                 var sec = times[n - 1];
                 min = min == null ? sec : Math.Min(min.Value, sec);
             }
-            if (userNoteTimes != null)
+            if (!unboundUserNotes && userNoteTimes != null)
             {
                 foreach (var n in u)
                 {
@@ -592,7 +604,7 @@ public sealed class NotesEngine
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             onProgress?.Invoke("正在准备逐字稿和词库…");
             ct.ThrowIfCancellationRequested();
-            var session = store.Snapshot(id);
+            var session = store.SnapshotForGeneration(id);
             if (session == null || !session.HasContent) return new(false, "该会议暂无逐字稿或手记。");
             if (!ai.HasKey) { Status = State.NoKey; return new(false, "尚未配置云端 API Key。"); }
             lastAttempt = DateTime.Now;
@@ -602,9 +614,10 @@ public sealed class NotesEngine
 
             var lines = session.Lines;
             var userNotes = session.UserNotes;
-            var userNoteTimes = userNotes is { Count: > 0 } un ? un.Select(x => x.T).ToList() : null;
+            var source = final ? new NoteGenerationSource(session) : null;
+            var userNoteTimes = source?.NoteTimes ?? userNotes?.Select(x => x.T).ToArray();
             var template = selectedTemplate ?? Template(session);
-            var based = final ? new MeetingNotes() : (id == ShownId ? Notes : session.Notes ?? new MeetingNotes());
+            var based = final ? new MeetingNotes() : session.Notes ?? new MeetingNotes();
             // Notes written with another template start over: their parts don't fit this one.
             if (!based.IsEmpty && (based.TemplateId ?? NoteTemplates.DefaultId) != template.Id) based = new MeetingNotes();
             var from = final ? 0 : Math.Min(based.Covered, lines.Count);
@@ -671,27 +684,32 @@ public sealed class NotesEngine
             int? lastSinglePromptLen = null;
             async Task<MeetingNotes?> RunWithBudgetAsync(int budget, int? maxTokens, bool jsonMode)
             {
+                // Do not union rejected tiers or the oversized single-prompt estimate
+                // with the set of notes actually sent in the successful pass.
+                source?.Reset();
                 var prompt = estimate <= budget * 2L
-                    ? NotesPrompt.Build(based, lines, from, lang, final, names, template, session.StartedAt, ct: ct, userNotes: userNotes) + glossary : null;
+                    ? NotesPrompt.Build(based, lines, from, lang, final, names, template, session.StartedAt, ct: ct,
+                        userNotes: userNotes, onUserNote: source == null ? null : source.Include) + glossary : null;
                 if (prompt == null || prompt.Length > budget)
                 {
+                    source?.Reset();
                     lastSinglePromptLen = null;
                     onProgress?.Invoke("正在分段整理长会议…");
                     return await NotesBatch.Generate(lines, lang, names, template, session.StartedAt,
                         p => CallChatAsync(p, maxTokens, jsonMode),
                         finalChat: p => CallChatAsync(p, maxTokens, jsonMode),
-                        ct: ct, glossary: glossary, maxPromptChars: budget, onProgress: onProgress, userNotes: userNotes);
+                        ct: ct, glossary: glossary, maxPromptChars: budget, onProgress: onProgress, userNotes: userNotes, source: source);
                 }
                 lastSinglePromptLen = prompt.Length;
                 onProgress?.Invoke("正在等待云端 API 返回纪要…");
-                var lineTimes = lines.Select(l => l.T).ToList();
+                var lineTimes = source?.LineTimes ?? lines.Select(l => l.T).ToArray();
                 var startT = lines.FirstOrDefault()?.T ?? userNoteTimes?.FirstOrDefault(t => t.HasValue) ?? 0;
                 for (var attempt = 1; attempt <= (final ? 2 : 1); attempt++)
                 {
                     ct.ThrowIfCancellationRequested();
                     var raw = await CallChatAsync(prompt, maxTokens, jsonMode);
-                    var parsed = NotesPrompt.Parse(NotesBatch.CompactJson(raw), lineTimes, startT, template, userNoteTimes)
-                                 ?? NotesPrompt.Parse(raw, lineTimes, startT, template, userNoteTimes);
+                    var parsed = NotesPrompt.Parse(NotesBatch.CompactJson(raw), lineTimes, startT, template, userNoteTimes, source?.Included)
+                                 ?? NotesPrompt.Parse(raw, lineTimes, startT, template, userNoteTimes, source?.Included);
                     if (parsed == null) throw new AiException(AiFailure.Parse);
                     if (NotesPrompt.Written(parsed, lang)) return parsed;
                     Log.Debug($"notes: reply not in {lang} (attempt {attempt}), dropped");
@@ -756,9 +774,10 @@ public sealed class NotesEngine
                     next.Title = prevTitle;
             }
             next.Covered = lines.Count;
-            next.UsedUserNotes = userNotes is { Count: > 0 } ? userNotes.Count : null;
+            next.UsedUserNotes = final ? source!.Count : userNotes is { Count: > 0 } ? userNotes.Count : null;
             next.UpdatedAt = DateTime.UtcNow;
             next.Final = final;
+            next.IsLiveDraft = !final;
             // Check inside the store lock, immediately before committing. Once committed,
             // a later cancel must not turn this successful pass into a reported cancellation.
             onProgress?.Invoke("正在保存纪要…");
@@ -775,7 +794,7 @@ public sealed class NotesEngine
                     template.Name,
                     lang,
                     elapsedMs);
-                if (!store.TryCommitNotesVersion(id, next, meta, keepExistingActive, ct, out committedVersion, out adopted, customTemplates))
+                if (!store.TryCommitNotesVersion(id, next, meta, keepExistingActive, ct, out committedVersion, out adopted, customTemplates, source))
                 {
                     Status = State.Failed;
                     return new(false, "纪要未能保存，请检查会议记录是否存在、磁盘空间和写入权限。");

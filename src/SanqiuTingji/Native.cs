@@ -134,12 +134,16 @@ internal static class Native
     }
 
     /// Kept out of screen shares and recordings (Windows 10 2004+; older systems show it black).
-    public static void SetCapturable(Window w, bool capturable)
+    public static bool SetCapturable(Window w, bool capturable)
     {
         var hwnd = new WindowInteropHelper(w).EnsureHandle();
-        if (capturable) { SetWindowDisplayAffinity(hwnd, WDA_NONE); return; }
-        if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)) SetWindowDisplayAffinity(hwnd, WDA_MONITOR);
+        if (capturable) return SetWindowDisplayAffinity(hwnd, WDA_NONE);
+        return SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) || SetWindowDisplayAffinity(hwnd, WDA_MONITOR);
     }
+
+    public static string CaptureStatus(bool hidden, bool applied) => !applied
+        ? (hidden ? "防共享未生效" : "共享状态未确认")
+        : (hidden ? "已开启防共享" : "共享中可见");
 
     // MARK: Launch at login
 

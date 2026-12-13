@@ -43,8 +43,13 @@ public sealed class NoteVersion
     public int CoveredLines { get; set; }
     /// Number of user notes included when this version was generated (absent when 0).
     public int? UserNoteCount { get; set; }
-    /// Short SHA-256 fingerprint of transcript lines (and user notes when present), used to surface "逐字稿/手记有更新".
+    /// Text-only digest kept for old builds and comparison with older archives.
     public string? TranscriptHash { get; set; }
+    public string? SourceSessionId { get; set; }
+    public string? SourceFingerprint { get; set; }
+    /// Position i corresponds to N(i+1), not to the i-th non-empty or timestamp-sorted note.
+    /// Null slots were omitted from the prompt or did not have an unambiguous stable id.
+    public List<string?>? UserNoteIds { get; set; }
     public long? DurationMs { get; set; }
     public MeetingNotes Notes { get; set; } = new();
 
@@ -141,9 +146,38 @@ public sealed class NoteVersion
     }
 
     public bool IsTranscriptStale(string currentTranscriptHash) =>
-        !string.IsNullOrEmpty(TranscriptHash)
-        && !string.IsNullOrEmpty(currentTranscriptHash)
-        && !string.Equals(TranscriptHash, currentTranscriptHash, StringComparison.Ordinal);
+        !string.IsNullOrEmpty(TranscriptHash) && TranscriptHash != currentTranscriptHash;
+
+    public bool IsTranscriptStale(Session session) => IsTranscriptStale(new NoteSourceCheck(session));
+    public bool IsTranscriptStale(NoteSourceCheck check) => GetSourceStatus(check) == NoteSourceStatus.Stale;
+    public NoteSourceStatus GetSourceStatus(Session session) => GetSourceStatus(new NoteSourceCheck(session));
+
+    public NoteSourceStatus GetSourceStatus(NoteSourceCheck check)
+    {
+        if (HasSourceMetadata)
+        {
+            if (!BoundTo(check)) return NoteSourceStatus.Unknown;
+            return SourceFingerprint == check.Fingerprint ? NoteSourceStatus.Current : NoteSourceStatus.Stale;
+        }
+        // Old builds hashed at commit time. A difference is useful, but matching text
+        // and counts cannot prove which N# an in-flight request originally received.
+        return !string.IsNullOrEmpty(TranscriptHash) && TranscriptHash != check.LegacyHash
+            ? NoteSourceStatus.Stale : NoteSourceStatus.Unknown;
+    }
+
+    /// A changed meeting can still contain the original note, at a different position.
+    /// Never fall back from a missing, ambiguous or skipped id to another note at N#.
+    public UserNote? ResolveUserNote(Session session, int number) => ResolveUserNote(new NoteSourceCheck(session), number);
+    public UserNote? ResolveUserNote(NoteSourceCheck check, int number)
+    {
+        if (!BoundTo(check) || UserNoteIds == null || number < 1 || number > UserNoteIds.Count) return null;
+        var id = UserNoteIds[number - 1];
+        if (string.IsNullOrWhiteSpace(id) || UserNoteIds.IndexOf(id) != UserNoteIds.LastIndexOf(id)) return null;
+        return check.Find(id);
+    }
+
+    private bool HasSourceMetadata => SourceSessionId != null || SourceFingerprint != null || UserNoteIds != null;
+    private bool BoundTo(NoteSourceCheck check) => SourceSessionId == check.SessionId && SourceFingerprint is { Length: 64 };
 
     internal NoteVersion Clone() =>
         JsonSerializer.Deserialize<NoteVersion>(JsonSerializer.Serialize(this, Json.Options), Json.Options)!;
@@ -229,15 +263,13 @@ public sealed partial class SessionStore
     public NotesVersionState GetNotesVersions(string sessionId, IReadOnlyList<NoteTemplate>? customTemplates = null)
     {
         Session? snap;
-        lock (gate)
-        {
-            snap = SnapshotLocked(sessionId);
-            if (snap == null) return NotesVersionState.Empty;
-        }
-
         NotesVersionArchive? archive;
         lock (saveWriter)
         {
+            // Read both sides of an adopt/commit together. Mixing two revisions would
+            // temporarily present a spurious external version with no evidence map.
+            lock (gate) snap = SnapshotLocked(sessionId);
+            if (snap == null) return NotesVersionState.Empty;
             archive = LoadArchiveLocked(sessionId);
         }
 
@@ -279,7 +311,23 @@ public sealed partial class SessionStore
         CancellationToken ct,
         out NoteVersion? committed,
         out bool adopted,
-        IReadOnlyList<NoteTemplate>? customTemplates = null)
+        IReadOnlyList<NoteTemplate>? customTemplates = null) =>
+        // Preserve this legacy API's change detector, but a caller-supplied engine
+        // label is never evidence of which notes were in a particular prompt.
+        TryCommitNotesVersion(sessionId, notes, meta, keepExistingActive, ct, out committed, out adopted,
+            customTemplates, source: null, legacyDigest: meta.SourceKind is NoteVersionSource.Cloud or NoteVersionSource.Cli);
+
+    internal bool TryCommitNotesVersion(
+        string sessionId,
+        MeetingNotes notes,
+        NoteVersionMeta meta,
+        bool keepExistingActive,
+        CancellationToken ct,
+        out NoteVersion? committed,
+        out bool adopted,
+        IReadOnlyList<NoteTemplate>? customTemplates,
+        NoteGenerationSource? source,
+        bool legacyDigest = false)
     {
         committed = null;
         adopted = false;
@@ -290,18 +338,21 @@ public sealed partial class SessionStore
             bool isLive;
             lock (gate)
             {
-                snap = SnapshotLocked(sessionId);
+                snap = SnapshotLocked(sessionId, deep: true);
                 isLive = LiveId == sessionId;
             }
-            if (snap == null) return false;
+            if (snap == null || source != null && source.SessionId != sessionId) return false;
 
             var existingArchive = LoadArchiveLocked(sessionId);
             var previousRaw = ReadRawArchiveLocked(sessionId);
+            if (File.Exists(NotesVersionsPath(sessionId)) && (previousRaw == null || existingArchive == null)) return false;
             var working = existingArchive == null
                 ? new NotesVersionArchive()
                 : CloneArchive(existingArchive);
 
-            var hasFormalCurrent = snap.Notes is { IsEmpty: false } && !(isLive && !snap.Notes.Final);
+            // End() clears LiveId before automatic generation. An in-process draft is
+            // still provisional; unlike an old file that simply lacks the Final flag.
+            var hasFormalCurrent = snap.Notes is { IsEmpty: false, IsLiveDraft: false } && !(isLive && !snap.Notes.Final);
             var hadAnyVersion = working.Versions.Count > 0 || hasFormalCurrent;
 
             if (working.Versions.Count == 0 && hasFormalCurrent && snap.Notes != null)
@@ -345,9 +396,12 @@ public sealed partial class SessionStore
                 TemplateName = tplName,
                 Language = string.IsNullOrWhiteSpace(meta.Language) ? "Simplified Chinese" : meta.Language,
                 PromptAngle = string.IsNullOrWhiteSpace(meta.PromptAngle) ? null : meta.PromptAngle.Trim(),
-                CoveredLines = notes.Covered > 0 ? notes.Covered : snap.Lines.Count,
-                UserNoteCount = snap.UserNotes is { Count: > 0 } un ? un.Count : null,
-                TranscriptHash = ComputeSourceHash(snap.Lines, snap.UserNotes),
+                CoveredLines = source?.LineTimes.Length ?? (legacyDigest && notes.Covered == 0 ? snap.Lines.Count : notes.Covered),
+                UserNoteCount = legacyDigest && snap.UserNotes is { Count: > 0 } all ? all.Count : source?.Count,
+                TranscriptHash = legacyDigest ? ComputeSourceHash(snap.Lines, snap.UserNotes) : source?.LegacyHash,
+                SourceFingerprint = source?.Fingerprint,
+                SourceSessionId = source?.SessionId,
+                UserNoteIds = source?.Map(),
                 DurationMs = meta.DurationMs is > 0 ? meta.DurationMs : null,
                 Notes = CloneNotes(notes),
             };
@@ -432,12 +486,12 @@ public sealed partial class SessionStore
     {
         lock (saveWriter)
         {
-            Session? snap;
-            lock (gate) snap = SnapshotLocked(sessionId);
+            var snap = SnapshotForGeneration(sessionId);
             if (snap == null) return false;
 
             var existingArchive = LoadArchiveLocked(sessionId);
             var previousRaw = ReadRawArchiveLocked(sessionId);
+            if (File.Exists(NotesVersionsPath(sessionId)) && (previousRaw == null || existingArchive == null)) return false;
             var working = MaterializeWorkingArchiveLocked(sessionId, snap, existingArchive, knownTemplates);
             if (working == null) return false;
 
@@ -594,7 +648,7 @@ public sealed partial class SessionStore
         }
     }
 
-    private void SyncActiveNotesVersionLocked(string sessionId)
+    private void SyncActiveNotesVersionLocked(string sessionId, bool preserveSource = true)
     {
         MeetingNotes? currentNotes;
         lock (gate)
@@ -610,23 +664,39 @@ public sealed partial class SessionStore
         var working = CloneArchive(existingArchive);
         var activeId = ResolveActiveId(working.Versions, working.ActiveVersionId);
         var active = working.Versions.FirstOrDefault(v => v.Id == activeId);
-        if (active == null || NotesEqual(active.Notes, currentNotes)) return;
+        if (active == null || preserveSource && NotesEqual(active.Notes, currentNotes)) return;
 
+        if (!preserveSource)
+        {
+            // A whole replacement via TryCommitNotes is not an edit of the generated
+            // version. Its N# references must never inherit the previous mapping.
+            active.SourceFingerprint = active.SourceSessionId = active.TranscriptHash = null;
+            active.UserNoteIds = null;
+            active.UserNoteCount = null;
+            active.CoveredLines = currentNotes.Covered;
+        }
         active.Notes = currentNotes;
         if (WriteArchiveAtomicLocked(sessionId, working, CancellationToken.None))
             versionCache[sessionId] = working;
     }
 
-    private Session? SnapshotLocked(string id)
+    /// Detached from subsequent in-place edits. UI refreshes use the cheaper Snapshot instead.
+    public Session? SnapshotForGeneration(string id)
+    {
+        lock (gate) return SnapshotLocked(id, deep: true);
+    }
+
+    private Session? SnapshotLocked(string id, bool deep = false)
     {
         var s = sessions.FirstOrDefault(x => x.Id == id);
         return s == null ? null : new Session
         {
             Id = s.Id, Title = s.Title, StartedAt = s.StartedAt, EndedAt = s.EndedAt, CreatedAt = s.CreatedAt,
-            Lines = s.Lines.ToList(),
+            Lines = deep ? s.Lines.Select(line => line.Clone()).ToList() : s.Lines.ToList(),
             UserNotes = s.UserNotes is { Count: > 0 } un ? un.Select(n => n.Clone()).ToList() : null,
             RecordedSeconds = s.RecordedSeconds, HasAudio = s.HasAudio,
-            Notes = s.Notes, Renamed = s.Renamed, TemplateId = s.TemplateId,
+            Notes = deep && s.Notes != null ? CloneNotes(s.Notes) : s.Notes,
+            Renamed = s.Renamed, TemplateId = s.TemplateId,
             VoiceNames = s.VoiceNames == null ? null : new(s.VoiceNames),
             VoiceGuesses = s.VoiceGuesses == null ? null : new(s.VoiceGuesses),
         };
@@ -800,8 +870,12 @@ public sealed partial class SessionStore
 
     private static string NewVersionId() => Guid.NewGuid().ToString("N")[..10];
 
-    private static MeetingNotes CloneNotes(MeetingNotes notes) =>
-        JsonSerializer.Deserialize<MeetingNotes>(JsonSerializer.Serialize(notes, Json.Options), Json.Options)!;
+    private static MeetingNotes CloneNotes(MeetingNotes notes)
+    {
+        var copy = JsonSerializer.Deserialize<MeetingNotes>(JsonSerializer.Serialize(notes, Json.Options), Json.Options)!;
+        copy.IsLiveDraft = notes.IsLiveDraft;
+        return copy;
+    }
 
     private static NotesVersionArchive CloneArchive(NotesVersionArchive archive) =>
         JsonSerializer.Deserialize<NotesVersionArchive>(JsonSerializer.Serialize(archive, Json.Options), Json.Options)!;

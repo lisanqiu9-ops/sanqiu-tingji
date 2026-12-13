@@ -1,4 +1,5 @@
 using System.Text.Json;
+using SanqiuTingji.Audio;
 
 namespace SanqiuTingji;
 
@@ -34,28 +35,46 @@ public sealed partial class SessionStore
         return copy.Id;
     }
 
-    /// Creates a placeholder session for an audio recording recovered after an unexpected app crash.
-    public string CreateRecoveredAudioSession(string preferredId, string title, DateTime startedAt, double durationSeconds)
+    // A private session library (tests, tools) must never clean recordings in the user's library.
+    private string? recordingDirectory;
+    internal string RecordingDirectory
+    {
+        get => recordingDirectory ??= root.Equals(Paths.Sessions, StringComparison.OrdinalIgnoreCase)
+            ? Paths.Recordings : Path.Combine(root, "recordings");
+        set => recordingDirectory = value;
+    }
+
+    internal void DiscardPendingRecording(string id) => PendingRecording.Discard(RecordingDirectory, id);
+
+    /// A placeholder is not evidence of playable audio. Only a verified file can set HasAudio.
+    public string CreateRecoveredAudioSession(string preferredId, string title, DateTime startedAt, double durationSeconds) =>
+        CreateRecoveredAudioSession(preferredId, title, startedAt, durationSeconds, null)!;
+
+    internal string? CreateRecoveredAudioSession(string preferredId, string title, DateTime startedAt, double durationSeconds,
+        PendingRecording? pending)
     {
         var id = string.IsNullOrWhiteSpace(preferredId) ? Guid.NewGuid().ToString("N") : preferredId;
-        Session session;
+        // Delete holds saveWriter through invalidation of the recording. Don't resurrect an orphan
+        // from an earlier directory scan, or overwrite a session.json the store couldn't read.
+        lock (saveWriter)
         lock (gate)
         {
+            if (pending != null && (pending.Cancelled || LiveId == id || !pending.Channels.Any(File.Exists))) return null;
             if (sessions.FirstOrDefault(x => x.Id == id) is { } existing) return existing.Id;
-            session = new Session
+            if (pending != null && File.Exists(Path.Combine(Folder(id), "session.json"))) return null;
+            sessions.Add(new Session
             {
                 Id = id,
                 Title = title,
                 Renamed = true,
                 StartedAt = startedAt.ToUniversalTime(),
                 EndedAt = startedAt.ToUniversalTime().AddSeconds(Math.Max(1, durationSeconds)),
-                HasAudio = true,
-            };
-            sessions.Add(session);
+                RecordedSeconds = durationSeconds,
+            });
             sessions.Sort((a, b) => b.StartedAt.CompareTo(a.StartedAt));
         }
-        SaveNow(session.Id);
+        SaveNow(id);
         Changed?.Invoke();
-        return session.Id;
+        return id;
     }
 }

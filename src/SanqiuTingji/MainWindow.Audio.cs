@@ -10,6 +10,7 @@ using System.Windows.Shapes;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using SanqiuTingji.Audio;
+using SanqiuTingji.Localization;
 
 namespace SanqiuTingji.App;
 
@@ -138,20 +139,24 @@ public partial class MainWindow
 
         if (!hasAudio)
         {
-            AudioEmptyTitle.Text = session.Id == model.LiveSessionId
-                ? "会议正在录制中，结束后自动生成可回放录音"
-                : "本场会议暂无原始录音";
-            AudioEmptyHint.Text = session.Id == model.LiveSessionId
-                ? "停止收听后会自动将本场音频压缩保存为轻量 M4A 文件，届时可在这里回放并与逐字稿双向定位。"
-                : "录音可能已被手动清理，或录制时未开启「保存会议录音」。所有逐字稿与会议纪要均完整保留。";
+            var (title, hint) = model.RecordingFor(session.Id) switch
+            {
+                RecordingStatus.Saving => ("正在保存原声", "保存完成后即可回放。"),
+                RecordingStatus.RetryPending => ("原声待恢复", "原声暂未保存。请检查空间和权限，重启听记后会自动重试。"),
+                RecordingStatus.Failed => ("原声录制异常", "原声录制异常，录音可能缺失或不完整。请检查磁盘空间或写入权限。"),
+                _ when session.Id == model.LiveSessionId => model.Meeting?.KeepsRecording == true
+                    ? ("本场将保留原声", "结束收听并保存成功后即可回放。")
+                    : ("本场未开启原声留存", "可在设置中开启，从下次收听生效。"),
+                _ => ("本场暂无可回放录音", "录音可能已清理，或本场未保存原声。"),
+            };
+            UiText.Set(AudioEmptyTitle, "Text", () => L.T(title));
+            UiText.Set(AudioEmptyHint, "Text", () => L.T(hint));
             playbackLines.Clear();
             return;
         }
 
         // Populate synchronized transcript lines with merged speaker colors and real meeting clock times
-        var numbers = SpeakerLabels.Numbers(session.Lines);
-        var names = SpeakerLabels.Names(session);
-        var colors = SpeakerLabels.ColorNumbers(session);
+        var (numbers, names, colors) = SpeakerLabels.ForDisplay(session);
         var startLocal = session.StartedAt.ToLocalTime();
         playbackLines.Clear();
         foreach (var l in session.Lines)
@@ -269,14 +274,18 @@ public partial class MainWindow
 
     private void JumpToAudioAt(double seconds)
     {
-        if (selected == null) return;
-        if (MeetingAudioStore.FindAudioPath(model.Store, selected) == null)
+        if (selected is not { } id) return;
+        if (MeetingAudioStore.FindAudioPath(model.Store, id) == null)
         {
             ShowGlassToast("本场会议没有可播放的原始录音");
             return;
         }
         TabAudio.IsChecked = true;
-        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => SeekToSeconds(seconds, autoPlay: true)));
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+        {
+            if (selected == id && loadedAudioSessionId == id && TabAudio.IsChecked == true)
+                SeekToSeconds(seconds, autoPlay: true);
+        }));
     }
 
     private void TranscriptTime_Click(object sender, MouseButtonEventArgs e)
@@ -487,11 +496,12 @@ public partial class MainWindow
         if (bytes <= 0) return;
         if (!Dialog.Confirm(this, "仅删除本场录音？",
                 $"将删除本场会议的原始录音（{MeetingAudioStore.FormatSize(bytes)}），释放磁盘空间。\n\n文字逐字稿、发言人标注和会议纪要会完整保留。",
-                "删除录音", danger: true)) return;
+                "删除录音", danger: true, defaultCancel: true)) return;
         if (loadedAudioSessionId == sessionId) StopAndCloseAudio();
         try
         {
             var freed = MeetingAudioStore.DeleteAudio(model.Store, sessionId);
+            model.ForgetDeletedAudio(sessionId);
             ShowGlassToast($"已删除录音（释放 {MeetingAudioStore.FormatSize(freed)}），纪要与逐字稿已保留");
             if (selected == sessionId && model.Store.Get(sessionId) is { } s)
                 RefreshAudioPane(s, sessionSwitched: false);

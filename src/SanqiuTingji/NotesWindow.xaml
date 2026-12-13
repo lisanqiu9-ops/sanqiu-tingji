@@ -209,7 +209,7 @@
                                 <Path x:Name="EyeSlash" Data="M2,9.8 L11,1.2" Stroke="#007AFF" StrokeThickness="1.4"
                                       StrokeStartLineCap="Round" StrokeEndLineCap="Round" Visibility="Collapsed"/>
                             </Canvas>
-                            <TextBlock x:Name="SharedText" Text="对方看不到" Foreground="#6B7280" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="SharedText" Foreground="#6B7280" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>
                     <CheckBox x:Name="TranslateSwitch" Content="{local:Loc Key='翻译'}" FontSize="11.5" Style="{StaticResource Switch}"
@@ -355,6 +355,8 @@
                                     IsEnabled="False" Click="QuickJotSend_Click" ToolTip="存入本场手记（Enter）"/>
                         </Grid>
                     </Border>
+                    <TextBlock x:Name="QuickJotError" Visibility="Collapsed" Margin="4,5,2,0" FontSize="11" TextWrapping="Wrap"
+                               Foreground="#AB281F" Text="{local:Loc Key='手记未保存，内容已保留。请检查磁盘空间或写入权限后重试。'}"/>
                     <DockPanel x:Name="QuickJotFocusHint" Visibility="Collapsed" Margin="4,5,2,0">
                         <TextBlock DockPanel.Dock="Right" Text="Esc 退出" FontSize="10.5" Foreground="{StaticResource Faint}"/>
                         <TextBlock Text="输入中 · Enter 存入并归还会议焦点 · Shift+Enter 换行" FontSize="10.5" Foreground="{StaticResource Primary}" TextTrimming="CharacterEllipsis"/>

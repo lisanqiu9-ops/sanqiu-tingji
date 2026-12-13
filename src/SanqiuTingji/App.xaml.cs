@@ -178,17 +178,17 @@ public partial class App : Application
     /// Stops everything cleanly, launches our own branded updating window from %TEMP% (no file locks
     /// in current/), then starts Velopack's silent updater waiting on our PID and exits so the new
     /// version replaces files without showing the legacy Windows blue-"i" TaskDialog and restarts.
-    public void RestartToUpdate()
+    public bool RestartToUpdate()
     {
         var targetVersion = Updates.ReadyVersion;
-        if (targetVersion == null) return;
-        Model.Shutdown();
+        if (targetVersion == null || !CanShutDown()) return false;
         UpdateProgressLauncher.TryLaunch(targetVersion, L.Language, Updates.InstallRoot);
         tray?.Dispose();
         single?.ReleaseMutex();
         single = null;
         Updates.ApplyAndRestart();
         Shutdown();
+        return true;
     }
 
     private static Guid PathScopedTrayGuid()
@@ -401,6 +401,7 @@ public partial class App : Application
             OpenSetup();
             return;
         }
+        if (notesWindow?.CanStartNextMeeting() == false) return;
         if (await Model.StartListening()) ShowLive();
     }
 
@@ -559,9 +560,23 @@ public partial class App : Application
             File.Copy(file, file.Replace(from, to), true);
     }
 
+    private bool CanShutDown()
+    {
+        if (Model.HasRejectedMemos && !Dialog.Confirm(mainWindow,
+                L.T("有手记尚未保存"), L.T("退出将丢失未保存的草稿。取消退出后，可回到原会议重试或复制内容。"),
+                L.T("仍然退出"), danger: true, defaultCancel: true)) return false;
+        if (Model.IsListening) Model.Meeting!.Stop();
+        Model.Store.Flush();
+        if (Model.Store.HasUnsavedChanges && !Dialog.Confirm(mainWindow,
+                L.T("仍有会议记录未保存"), L.T("现在退出将丢失尚未写入的内容。取消退出可继续自动重试。"),
+                L.T("仍然退出"), danger: true, defaultCancel: true)) return false;
+        Model.Shutdown();
+        return true;
+    }
+
     public void Quit()
     {
-        Model.Shutdown();
+        if (!CanShutDown()) return;
         Updates.ApplyOnExit();
         tray?.Dispose();
         single?.ReleaseMutex();

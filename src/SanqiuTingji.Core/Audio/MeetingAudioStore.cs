@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using NAudio.MediaFoundation;
 using NAudio.Wave;
 
@@ -11,22 +12,86 @@ public static class MeetingAudioStore
     public const string CompressedName = "audio.m4a";
     public const string FallbackName = "audio.wav";
 
-    private static int mfStarted;
+    private static readonly object MfGate = new();
+    private static bool mfStarted;
+    private static readonly ConcurrentDictionary<string, (long Length, DateTime Modified)> Playable = new(StringComparer.OrdinalIgnoreCase);
 
     private static void EnsureMediaFoundation()
     {
-        if (Interlocked.Exchange(ref mfStarted, 1) == 0)
+        lock (MfGate)
+        {
+            if (mfStarted) return;
             MediaFoundationApi.Startup();
+            mfStarted = true;
+        }
     }
 
     public static string? FindAudioPath(SessionStore store, string sessionId)
     {
         var dir = store.Folder(sessionId);
         var m4a = Path.Combine(dir, CompressedName);
-        if (File.Exists(m4a)) return m4a;
+        if (Probe(m4a) == Playback.Match) return m4a;
         var wav = Path.Combine(dir, FallbackName);
-        if (File.Exists(wav)) return wav;
-        return null;
+        return Probe(wav) == Playback.Match ? wav : null;
+    }
+
+    // A list refresh needs only a cached playback probe. Before discarding any raw audio we always
+    // decode to EOF, including files found after a crash: a valid first frame isn't enough.
+    private enum Playback { Unknown, Shorter, Match, Longer }
+
+    private static Playback Probe(string path, double? expectedSeconds = null)
+    {
+        try
+        {
+            var file = new FileInfo(path);
+            if (!file.Exists || file.Length < 44) return Playback.Unknown;
+            var stamp = (file.Length, file.LastWriteTimeUtc);
+            if (expectedSeconds == null && Playable.TryGetValue(path, out var cached) && cached == stamp) return Playback.Match;
+            bool wav = path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase);
+            if (!wav) EnsureMediaFoundation();
+            using WaveStream reader = wav ? new WaveFileReader(path) : new MediaFoundationReader(path);
+            var declared = reader.TotalTime.TotalSeconds;
+            if (declared <= 0 || reader.WaveFormat.AverageBytesPerSecond <= 0) return Playback.Unknown;
+            var buffer = new byte[32768];
+            long decoded = reader.Read(buffer, 0, buffer.Length);
+            if (decoded <= 0) return Playback.Unknown;
+            if (expectedSeconds is { } expected)
+            {
+                int read;
+                while ((read = reader.Read(buffer, 0, buffer.Length)) > 0) decoded += read;
+                var seconds = decoded / (double)reader.WaveFormat.AverageBytesPerSecond;
+                // AAC encoders pad the final frame and may include priming samples.
+                var tolerance = wav ? 0.001 : Math.Min(0.25, expected * 0.35);
+                if (Math.Abs(seconds - declared) > tolerance) return Playback.Unknown;
+                if (seconds < expected - tolerance) return Playback.Shorter;
+                if (seconds > expected + tolerance) return Playback.Longer;
+            }
+            else Playable[path] = stamp;
+            return Playback.Match;
+        }
+        catch { return Playback.Unknown; }
+    }
+
+    // If cleanup left just the short channel, the existing mix may be much longer. A file we can't
+    // verify must survive replacement as a separate backup; never treat it as proof of a save.
+    private static bool HasCompleteMix(string dir, double duration, out string? unverified)
+    {
+        unverified = null;
+        var shortFile = false;
+        foreach (var name in new[] { CompressedName, FallbackName })
+        {
+            var path = Path.Combine(dir, name);
+            try { if (new FileInfo(path).Length == 0) continue; }
+            catch (FileNotFoundException) { continue; }
+            switch (Probe(path, duration))
+            {
+                case Playback.Match or Playback.Longer when !shortFile && unverified == null: return true;
+                case Playback.Shorter: shortFile = true; break;
+                case Playback.Unknown when unverified == null: unverified = path; break;
+                default: throw new InvalidDataException("Cannot confirm the existing recording.");
+            }
+        }
+        return false;
     }
 
     public static long AudioBytes(SessionStore store, string sessionId)
@@ -37,16 +102,32 @@ public static class MeetingAudioStore
         catch { return 0; }
     }
 
-    public static (int SessionsWithAudio, long TotalBytes) StorageStats(SessionStore store)
+    /// Cheap presence hint for list rows only, never a commit/recovery decision.
+    public static bool HasAudioFile(SessionStore store, string sessionId)
     {
-        var count = 0;
+        var dir = store.Folder(sessionId);
+        static bool Present(string path)
+        {
+            try { return new FileInfo(path) is { Exists: true, Length: > 44 }; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+        }
+        return Present(Path.Combine(dir, CompressedName)) || Present(Path.Combine(dir, FallbackName));
+    }
+
+    public static (int SessionsWithAudio, long TotalBytes) StorageStats(SessionStore store) => StorageStats(store, out _);
+
+    public static (int SessionsWithAudio, long TotalBytes) StorageStats(SessionStore store, out string[] sessionIds)
+    {
+        var ids = new List<string>();
         long total = 0;
         foreach (var s in store.All)
         {
+            if (s.Id == store.LiveId) continue;
             var bytes = AudioBytes(store, s.Id);
-            if (bytes > 0) { count++; total += bytes; }
+            if (bytes > 0) { ids.Add(s.Id); total += bytes; }
         }
-        return (count, total);
+        sessionIds = ids.ToArray();
+        return (ids.Count, total);
     }
 
     public static string FormatSize(long bytes)
@@ -59,165 +140,132 @@ public static class MeetingAudioStore
     }
 
     /// Mixes up to two 16 kHz mono 16-bit PCM WAV files into one compact M4A inside the session folder.
-    public static bool SaveFromChannels(SessionStore store, string sessionId, string?[] wavPaths)
-    {
-        var valid = wavPaths.Where(p => !string.IsNullOrEmpty(p) && File.Exists(p)).Select(p => p!).ToList();
-        if (valid.Count == 0) return false;
-        try
-        {
-            var dir = store.Folder(sessionId);
-            Directory.CreateDirectory(dir);
-            var mixedWav = Path.Combine(dir, ".mix-tmp.wav");
-            try
-            {
-                if (valid.Count == 1)
-                    File.Copy(valid[0], mixedWav, overwrite: true);
-                else
-                    MixTwoMono16Wavs(valid[0], valid[1], mixedWav);
+    public static bool SaveFromChannels(SessionStore store, string sessionId, string?[] wavPaths) =>
+        SaveFromChannels(store, sessionId, wavPaths, null);
 
-                var ok = EncodeWavToSession(mixedWav, dir);
-                if (ok) store.Mutate(sessionId, s => s.HasAudio = true);
-                return ok;
-            }
-            finally
-            {
-                try { if (File.Exists(mixedWav)) File.Delete(mixedWav); } catch { }
-            }
-        }
-        catch (Exception e)
+    internal static bool SaveFromChannels(SessionStore store, string sessionId, string?[] wavPaths, PendingRecording? pending,
+        string? unverified = null)
+    {
+        var inputs = wavPaths.OfType<string>().ToArray();
+        if (inputs.Length is < 1 or > 2) return false;
+        return Save(store, sessionId, ".mix-tmp.wav", mixed =>
         {
-            Log.Debug($"audio store: save failed {e.Message}");
-            return false;
-        }
+            // Don't quietly lose a missing, busy or malformed second channel.
+            var expected = inputs.Max(path => { using var r = new RecordingReader(path); return r.Seconds; });
+            if (inputs.Length == 1) File.Copy(inputs[0], mixed, true);
+            else MixTwoMono16Wavs(inputs[0], inputs[1], mixed);
+            return expected;
+        }, pending, unverified);
     }
 
     /// Saves 16 kHz mono float samples (e.g. from imported audio/video) into compact M4A.
-    public static bool SaveFromSamples(SessionStore store, string sessionId, float[] samples, int sampleRate = 16000)
-    {
-        if (samples.Length == 0) return false;
-        try
+    public static bool SaveFromSamples(SessionStore store, string sessionId, float[] samples, int sampleRate = 16000) =>
+        samples.Length > 0 && Save(store, sessionId, ".import-tmp.wav", temp =>
         {
-            var dir = store.Folder(sessionId);
-            Directory.CreateDirectory(dir);
-            var tempWav = Path.Combine(dir, ".import-tmp.wav");
-            try
-            {
-                using (var writer = new WaveFileWriter(tempWav, new WaveFormat(sampleRate, 16, 1)))
-                {
-                    var pcm = new byte[Math.Min(samples.Length, 32768) * 2];
-                    var offset = 0;
-                    while (offset < samples.Length)
-                    {
-                        var take = Math.Min(samples.Length - offset, pcm.Length / 2);
-                        for (var i = 0; i < take; i++)
-                        {
-                            var v = (short)Math.Clamp(samples[offset + i] * 32767f, short.MinValue, short.MaxValue);
-                            pcm[2 * i] = (byte)v;
-                            pcm[2 * i + 1] = (byte)(v >> 8);
-                        }
-                        writer.Write(pcm, 0, take * 2);
-                        offset += take;
-                    }
-                }
-                var ok = EncodeWavToSession(tempWav, dir);
-                if (ok) store.Mutate(sessionId, s => s.HasAudio = true);
-                return ok;
-            }
-            finally
-            {
-                try { if (File.Exists(tempWav)) File.Delete(tempWav); } catch { }
-            }
-        }
-        catch (Exception e)
-        {
-            Log.Debug($"audio store: import save failed {e.Message}");
-            return false;
-        }
-    }
+            using var writer = new WaveFileWriter(temp, new WaveFormat(sampleRate, 16, 1));
+            writer.WriteSamples(samples, 0, samples.Length);
+            return samples.Length / (double)sampleRate;
+        });
 
     /// Saves an imported audio/video file's audio track as compact mono M4A inside the session folder.
-    public static bool SaveFromMediaFile(SessionStore store, string sessionId, string sourceFile)
+    public static bool SaveFromMediaFile(SessionStore store, string sessionId, string sourceFile) =>
+        File.Exists(sourceFile) && Save(store, sessionId, ".import-media-tmp.wav", temp =>
+        {
+            EnsureMediaFoundation();
+            using var reader = new MediaFoundationReader(sourceFile);
+            var format = reader.WaveFormat;
+            var resampler = new Resampler(format.SampleRate, 16000);
+            var block = Math.Max(1, (int)format.BlockAlign);
+            var raw = new byte[Math.Max(block, format.AverageBytesPerSecond / 2 / block * block)];
+            using var writer = new WaveFileWriter(temp, new WaveFormat(16000, 16, 1));
+            int read;
+            while ((read = reader.Read(raw, 0, raw.Length)) > 0)
+            {
+                var mono = resampler.Process(Resampler.ToMonoFloat(raw, read, format));
+                writer.WriteSamples(mono, 0, mono.Length);
+            }
+            return writer.Length / 32000.0;
+        });
+
+    private static bool Save(SessionStore store, string id, string tempName, Func<string, double> writeWav,
+        PendingRecording? pending = null, string? unverified = null)
     {
-        if (!File.Exists(sourceFile)) return false;
+        if (store.Get(id) == null) return false;
+        var claim = pending ?? PendingRecording.Claim(store.RecordingDirectory, id, PendingRecording.Keep);
+        if (claim == null) return false;
+        var dir = store.Folder(id);
+        var wav = Path.Combine(dir, tempName);
+        var aac = Path.Combine(dir, ".encode-tmp.m4a");
         try
         {
-            var dir = store.Folder(sessionId);
-            Directory.CreateDirectory(dir);
-            var tempWav = Path.Combine(dir, ".import-media-tmp.wav");
-            try
+            if (claim.Cancelled) return false;
+            var seconds = writeWav(wav);
+            if (seconds <= 0 || Probe(wav, seconds) != Playback.Match) return false;
+            var compressed = TryEncode(wav, aac, seconds);
+            return Publish(store, id, claim, () =>
             {
-                EnsureMediaFoundation();
-                using (var reader = new MediaFoundationReader(sourceFile))
+                // Do not mistake an occupied target for a codec failure and switch formats.
+                var target = Path.Combine(dir, compressed ? CompressedName : FallbackName);
+                var other = Path.Combine(dir, compressed ? FallbackName : CompressedName);
+                var ready = compressed ? aac : wav;
+                var backup = unverified == null ? null : Path.Combine(dir, $".audio-backup-{Guid.NewGuid():N}{Path.GetExtension(unverified)}");
+                if (unverified == target) File.Replace(ready, target, backup);
+                else
                 {
-                    var format = reader.WaveFormat;
-                    var resampler = new Resampler(format.SampleRate, 16000);
-                    var blockAlign = Math.Max(1, format.BlockAlign);
-                    var bufLen = Math.Max(blockAlign, format.AverageBytesPerSecond / 2 / blockAlign * blockAlign);
-                    var rawBuf = new byte[bufLen];
-                    using var writer = new WaveFileWriter(tempWav, new WaveFormat(16000, 16, 1));
-                    int read;
-                    while ((read = reader.Read(rawBuf, 0, rawBuf.Length)) > 0)
-                    {
-                        var mono = resampler.Process(Resampler.ToMonoFloat(rawBuf, read, format));
-                        if (mono.Length == 0) continue;
-                        var pcm = new byte[mono.Length * 2];
-                        for (var i = 0; i < mono.Length; i++)
-                        {
-                            var v = (short)Math.Clamp(mono[i] * 32767f, short.MinValue, short.MaxValue);
-                            pcm[2 * i] = (byte)v;
-                            pcm[2 * i + 1] = (byte)(v >> 8);
-                        }
-                        writer.Write(pcm, 0, pcm.Length);
-                    }
+                    if (unverified == other) File.Move(other, backup!);
+                    File.Move(ready, target, true);
                 }
-                var ok = EncodeWavToSession(tempWav, dir);
-                if (ok) store.Mutate(sessionId, s => s.HasAudio = true);
-                return ok;
-            }
-            finally
-            {
-                try { if (File.Exists(tempWav)) File.Delete(tempWav); } catch { }
-            }
+                Playable.TryRemove(target, out _);
+                if (File.Exists(other)) File.Delete(other);
+            });
         }
         catch (Exception e)
         {
-            Log.Debug($"audio store: save from media file failed {e.Message}");
+            Log.Debug($"audio store: save failed {e.GetType().Name}");
             return false;
+        }
+        finally
+        {
+            PendingRecording.TryDelete(wav);
+            PendingRecording.TryDelete(aac);
+            if (pending == null) claim.Release(false);
         }
     }
 
-    private static bool EncodeWavToSession(string wavPath, string sessionDir)
+    private static bool Publish(SessionStore store, string id, PendingRecording claim, Action? replace = null)
     {
-        var m4aPath = Path.Combine(sessionDir, CompressedName);
-        var wavFallback = Path.Combine(sessionDir, FallbackName);
+        var published = false;
+        // Mutate serializes the short rename with deletion. Encoding and decoding stay outside it.
+        store.Mutate(id, s =>
+        {
+            if (claim.Cancelled) return;
+            replace?.Invoke();
+            s.HasAudio = published = true;
+        });
+        return published && store.TrySaveNow(id) && !claim.Cancelled;
+    }
+
+    private static bool TryEncode(string wav, string aac, double seconds)
+    {
         try
         {
             EnsureMediaFoundation();
-            using var reader = new WaveFileReader(wavPath);
-            // Windows Media Foundation AAC encoder commonly accepts 44.1k/48k/24k/16k mono; try direct 48 kbps then 44.1k resample.
-            try
-            {
-                MediaFoundationEncoder.EncodeToAac(reader, m4aPath, 48000);
-            }
+            using var reader = new WaveFileReader(wav);
+            try { MediaFoundationEncoder.EncodeToAac(reader, aac, 48000); }
             catch
             {
+                File.Delete(aac);
                 reader.Position = 0;
                 using var resampled = new MediaFoundationResampler(reader, new WaveFormat(44100, 16, 1)) { ResamplerQuality = 40 };
-                MediaFoundationEncoder.EncodeToAac(resampled, m4aPath, 64000);
+                MediaFoundationEncoder.EncodeToAac(resampled, aac, 64000);
             }
-            if (File.Exists(m4aPath) && new FileInfo(m4aPath).Length > 0)
-            {
-                try { if (File.Exists(wavFallback)) File.Delete(wavFallback); } catch { }
-                Log.Debug($"audio store: encoded {CompressedName} ({FormatSize(new FileInfo(m4aPath).Length)})");
-                return true;
-            }
+            return Probe(aac, seconds) == Playback.Match;
         }
         catch (Exception e)
         {
-            Log.Debug($"audio store: AAC encode failed ({e.Message}), falling back to WAV");
+            Log.Debug($"audio store: AAC encode failed ({e.GetType().Name}), falling back to verified WAV");
+            return false;
         }
-        File.Copy(wavPath, wavFallback, overwrite: true);
-        return File.Exists(wavFallback);
     }
 
     private static void MixTwoMono16Wavs(string pathA, string pathB, string outputPath)
@@ -251,23 +299,31 @@ public static class MeetingAudioStore
     public static long DeleteAudio(SessionStore store, string sessionId)
     {
         long freed = 0;
-        var dir = store.Folder(sessionId);
-        foreach (var name in new[] { CompressedName, FallbackName })
+        store.Mutate(sessionId, s =>
         {
-            var p = Path.Combine(dir, name);
-            if (!File.Exists(p)) continue;
-            var len = new FileInfo(p).Length;
-            File.Delete(p);
-            freed += len;
-        }
-        if (store.Get(sessionId) != null)
-            store.Mutate(sessionId, s => s.HasAudio = false);
+            if (store.LiveId == sessionId) throw new InvalidOperationException("The live recording cannot be deleted.");
+            store.DiscardPendingRecording(sessionId);
+            var dir = store.Folder(sessionId);
+            string[] backups = Directory.Exists(dir) ? Directory.GetFiles(dir, ".audio-backup-*") : [];
+            foreach (var path in backups.Append(Path.Combine(dir, CompressedName)).Append(Path.Combine(dir, FallbackName)))
+            {
+                if (!File.Exists(path)) continue;
+                var len = new FileInfo(path).Length;
+                File.Delete(path);
+                Playable.TryRemove(path, out _);
+                freed += len;
+            }
+            s.HasAudio = false;
+        });
+        store.TrySaveNow(sessionId);
         return freed;
     }
 
     /// Bulk-deletes meeting audio files (all, or older than `olderThanDays`), preserving transcripts & notes.
-    public static (int DeletedCount, long FreedBytes) DeleteAllAudio(SessionStore store, int? olderThanDays = null)
+    public static (int DeletedCount, long FreedBytes) DeleteAllAudio(SessionStore store, int? olderThanDays = null,
+        IReadOnlyCollection<string>? sessionIds = null)
     {
+        var confirmed = sessionIds?.ToHashSet(StringComparer.Ordinal);
         var cutoff = olderThanDays is { } d ? DateTime.UtcNow.AddDays(-d) : (DateTime?)null;
         var count = 0;
         long freed = 0;
@@ -275,6 +331,7 @@ public static class MeetingAudioStore
         {
             if (s.Id == store.LiveId) continue;
             if (cutoff != null && s.StartedAt.ToUniversalTime() > cutoff.Value) continue;
+            if (confirmed != null && !confirmed.Contains(s.Id)) continue;
             if (FindAudioPath(store, s.Id) == null) continue;
             try
             {
@@ -335,11 +392,17 @@ public static class MeetingAudioStore
         }
     }
 
-    public sealed record RecoveryReport(int RecoveredCount, List<string> SessionIds);
+    public sealed record RecoveryReport(int RecoveredCount, List<string> SessionIds)
+    {
+        public List<string> FailedSessionIds { get; init; } = [];
+        public int FailedCount => FailedSessionIds.Count;
+    }
 
     /// Repairs a PCM WAV file whose RIFF/data chunk sizes stayed 0 because the process crashed before Dispose().
     /// Returns true if the file holds at least 0.5 s of valid audio (16 kHz 16-bit mono = 16000 bytes).
-    public static bool RepairTruncatedWavHeader(string wavPath)
+    public static bool RepairTruncatedWavHeader(string wavPath) => RepairHeader(wavPath, 16000);
+
+    private static bool RepairHeader(string wavPath, int minBytes)
     {
         if (!File.Exists(wavPath)) return false;
         try
@@ -374,7 +437,7 @@ public static class MeetingAudioStore
             var payloadStart = dataOffset + 8L;
             var rawDataLen = len - payloadStart;
             rawDataLen -= rawDataLen & 1; // align to 16-bit sample boundary
-            if (rawDataLen < 16000) return false; // less than ~0.5 s of 16 kHz mono PCM
+            if (rawDataLen < minBytes || payloadStart + rawDataLen - 8 > uint.MaxValue) return false;
 
             var expectedRiff = (uint)Math.Min(uint.MaxValue, payloadStart + rawDataLen - 8);
             var expectedData = (uint)Math.Min(uint.MaxValue, rawDataLen);
@@ -398,83 +461,95 @@ public static class MeetingAudioStore
         }
     }
 
-    /// Scans the temporary recordings folder on startup and recovers any unfinalized WAV files left by a crash.
-    public static RecoveryReport RecoverInterruptedRecordings(SessionStore store, string recordingsDir)
+    public static RecoveryReport RecoverInterruptedRecordings(SessionStore store, string recordingsDir) =>
+        RecoverInterruptedRecordings(store, recordingsDir, recoverLegacy: true);
+
+    /// Old releases mixed both uses in the root. When consent is uncertain leave those files alone.
+    public static RecoveryReport RecoverInterruptedRecordings(SessionStore store, string recordingsDir, bool recoverLegacy)
     {
-        var recoveredIds = new List<string>();
-        if (!Directory.Exists(recordingsDir)) return new RecoveryReport(0, recoveredIds);
-
-        var groups = new Dictionary<string, (string? Pc, string? Mic)>(StringComparer.OrdinalIgnoreCase);
-        foreach (var file in Directory.EnumerateFiles(recordingsDir, "*.wav"))
+        store.RecordingDirectory = recordingsDir;
+        var recovered = new List<string>();
+        var failed = new List<string>();
+        foreach (var kind in new[] { PendingRecording.Review, PendingRecording.Keep, "" })
         {
-            var stem = Path.GetFileNameWithoutExtension(file);
-            var isMic = stem.EndsWith("-mic", StringComparison.OrdinalIgnoreCase);
-            var sessionId = isMic ? stem[..^4] : stem;
-            if (string.IsNullOrWhiteSpace(sessionId)) continue;
-            groups.TryGetValue(sessionId, out var pair);
-            groups[sessionId] = isMic ? (pair.Pc, file) : (file, pair.Mic);
-        }
+            var dir = Path.Combine(recordingsDir, kind);
+            if (!Directory.Exists(dir)) continue;
+            string[] files;
+            try { files = Directory.GetFiles(dir, "*.wav"); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                Log.Debug($"audio: recovery scan failed {e.GetType().Name}");
+                failed.Add("");
+                continue;
+            }
+            var ids = files.Select(p => Path.GetFileNameWithoutExtension(p))
+                .Select(s => s.EndsWith("-mic", StringComparison.OrdinalIgnoreCase) ? s[..^4] : s)
+                .Distinct(StringComparer.OrdinalIgnoreCase);
+            foreach (var id in ids)
+            {
+                if (string.IsNullOrWhiteSpace(id) || id is "." or ".." || store.LiveId == id) continue;
+                var item = PendingRecording.Claim(recordingsDir, id, kind);
+                if (item == null) continue;
+                bool clean = false;
+                try
+                {
+                    if (store.LiveId == id || item.Cancelled) continue;
+                    if (kind == PendingRecording.Review) { clean = true; continue; }
+                    if (kind == "" && !recoverLegacy) continue;
+                    // Re-read under the claim: another attempt or an explicit delete may have won.
+                    var paths = item.Channels.Where(File.Exists).ToArray();
+                    if (paths.Length == 0) continue;
+                    var duration = InspectChannels(paths);
+                    if (duration <= 0) { clean = true; continue; }
+                    var start = File.GetCreationTimeUtc(paths[0]);
+                    var title = $"[已恢复] 异常中断录音 {start.ToLocalTime():M月d日 HH:mm}";
+                    if (store.CreateRecoveredAudioSession(id, title, start, duration, item) == null)
+                        throw new IOException("Cannot recover the recording into this session.");
 
-        foreach (var (sessionId, pair) in groups)
+                    var complete = HasCompleteMix(store.Folder(id), duration, out var unverified);
+                    var alreadySaved = complete && store.Get(id)?.HasAudio == true;
+                    clean = complete ? Publish(store, id, item) : SaveFromChannels(store, id, paths, item, unverified);
+                    if (clean && !alreadySaved) recovered.Add(id);
+                    if (!clean && !item.Cancelled) failed.Add(id);
+                }
+                catch (Exception e)
+                {
+                    if (!item.Cancelled) failed.Add(id);
+                    Log.Debug($"audio: recovery failed {e.GetType().Name}");
+                }
+                finally { item.Release(clean); }
+            }
+            // Only remove an empty legacy root. Capture may be between creating a keep/review
+            // directory and opening its first channel on another thread.
+            if (kind == "")
+                try { Directory.Delete(dir, recursive: false); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        return new RecoveryReport(recovered.Count, recovered) { FailedSessionIds = failed };
+    }
+
+    private static double InspectChannels(string[] paths)
+    {
+        var audible = false;
+        var seconds = 0d;
+        var buffer = new byte[32768];
+        foreach (var path in paths)
         {
-            var validPaths = new List<string>();
-            var allPaths = new[] { pair.Pc, pair.Mic }.Where(p => p != null).Select(p => p!).ToList();
-            try
+            // An unused mic is a valid zero-length channel; a busy or unreadable one isn't.
+            if (!RepairHeader(path, 0)) throw new InvalidDataException();
+            using var reader = new WaveFileReader(path);
+            var format = reader.WaveFormat;
+            if (format.Encoding != WaveFormatEncoding.Pcm || format.Channels != 1 ||
+                format.SampleRate != 16000 || format.BitsPerSample != 16) throw new InvalidDataException();
+            seconds = Math.Max(seconds, reader.TotalTime.TotalSeconds);
+            var signal = new RecordingSignal();
+            int read;
+            while (!audible && (read = reader.Read(buffer, 0, buffer.Length)) > 0)
             {
-                foreach (var p in allPaths)
-                {
-                    if (RepairTruncatedWavHeader(p)) validPaths.Add(p);
-                }
-
-                if (validPaths.Count == 0) continue;
-
-                // Already has saved audio? Just clean up the stale temporary WAV files.
-                if (store.Get(sessionId) != null && FindAudioPath(store, sessionId) != null)
-                    continue;
-
-                var targetId = sessionId;
-                if (store.Get(targetId) == null)
-                {
-                    double durationSec = 0;
-                    var startedAt = DateTime.UtcNow;
-                    try
-                    {
-                        using var reader = new WaveFileReader(validPaths[0]);
-                        durationSec = reader.TotalTime.TotalSeconds;
-                        startedAt = File.GetCreationTimeUtc(validPaths[0]);
-                    }
-                    catch { }
-                    var local = startedAt.ToLocalTime();
-                    var title = $"[已恢复] 异常中断录音 {local:M月d日 HH:mm}";
-                    targetId = store.CreateRecoveredAudioSession(targetId, title, startedAt, durationSec);
-                }
-
-                if (SaveFromChannels(store, targetId, validPaths.ToArray()))
-                {
-                    recoveredIds.Add(targetId);
-                    Log.Debug($"audio store: recovered crash recording for session {targetId}");
-                }
-            }
-            catch (Exception e)
-            {
-                Log.Debug($"audio store: recover failed for {sessionId}: {e.Message}");
-            }
-            finally
-            {
-                foreach (var p in allPaths)
-                {
-                    try { if (File.Exists(p)) File.Delete(p); } catch { }
-                }
+                signal.Add(buffer.AsSpan(0, read));
+                audible = signal.HasAudio;
             }
         }
-
-        try
-        {
-            if (Directory.Exists(recordingsDir) && !Directory.EnumerateFileSystemEntries(recordingsDir).Any())
-                Directory.Delete(recordingsDir, false);
-        }
-        catch { }
-
-        return new RecoveryReport(recoveredIds.Count, recoveredIds);
+        return audible ? seconds : 0;
     }
 }

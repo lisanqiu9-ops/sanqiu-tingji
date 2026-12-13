@@ -10,14 +10,15 @@ public sealed class TranslationService(AiClient ai)
     /// The user's glossary: its spellings and fixed translations win over the translator's.
     public SanqiuTingji.Glossary? Terms { get; set; }
 
-    public bool Available => ai.Usable;
+    public Func<bool>? CanSend { get; init; }
+    public bool Available => ai.Usable && CanSend?.Invoke() != false;
 
     /// `shown`: a quick translation of this text already on screen (the line's draft). The AI keeps
     /// its wording where it is right, so the line read a moment ago doesn't turn into other words.
     public async Task<string?> Translate(string text, string source, string target, Kind kind, string? shown = null)
     {
         if (source == target) return text;
-        if (!ai.Usable) return null;
+        if (!Available) return null;
         var started = DateTime.Now;
         var out1 = await ViaAi(text, source, target, kind, shown);
         if (out1 != null)
@@ -41,7 +42,7 @@ public sealed class TranslationService(AiClient ai)
         try
         {
             var reply = await ai.Chat(prompt, "Translate.", AiClient.Priority.Translate,
-                maxTokens: 400, timeout: TimeSpan.FromSeconds(kind == Kind.Draft ? 4 : 6));
+                maxTokens: 400, timeout: TimeSpan.FromSeconds(kind == Kind.Draft ? 4 : 6), canSend: CanSend);
             return reply.Length == 0 ? null : reply;
         }
         catch (Exception e)

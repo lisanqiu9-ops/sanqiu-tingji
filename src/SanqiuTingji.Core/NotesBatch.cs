@@ -52,7 +52,7 @@ internal static class NotesBatch
         string glossary = "",
         int maxPromptChars = MaxPromptChars,
         Action<string>? onProgress = null,
-        IReadOnlyList<UserNote>? userNotes = null)
+        IReadOnlyList<UserNote>? userNotes = null, NoteGenerationSource? source = null)
     {
         ct.ThrowIfCancellationRequested();
         var budget = Math.Max(MaxPromptChars, maxPromptChars);
@@ -84,7 +84,8 @@ internal static class NotesBatch
             var fullRaw = NotesPrompt.FormatUserNotes(userNotes);
             var availableForNotes = Math.Max(0, capacity - (2 * MaxResultChars + 2));
             userNotesBudget = Math.Min(fullRaw.Length, Math.Min(Math.Max(1200, budget / 5), availableForNotes));
-            fullUserNotesText = userNotesBudget > 0 ? NotesPrompt.FormatUserNotes(userNotes, maxChars: userNotesBudget) : "";
+            fullUserNotesText = userNotesBudget > 0 ? NotesPrompt.FormatUserNotes(userNotes, maxChars: userNotesBudget,
+                onUserNote: source == null ? null : source.Include) : "";
             capacity -= fullUserNotesText.Length;
         }
         // For large-context cloud models, do not impose an artificial 19K cap: allow the full half-window
@@ -215,7 +216,8 @@ internal static class NotesBatch
                             var minT = i == 0 ? double.NegativeInfinity : times[Math.Max(0, item.StartLine - 1)] - 30;
                             var maxT = i == inputs.Count - 1 ? double.PositiveInfinity : times[Math.Min(times.Count - 1, item.EndLine - 1)] + 30;
                             var picked = SelectUserNotesForRange(userNotes, minT, maxT, includeUntimed: false);
-                            notesForCall = picked.Count > 0 ? NotesPrompt.FormatUserNotes(userNotes, picked, userNotesBudget) : "";
+                            notesForCall = picked.Count > 0 ? NotesPrompt.FormatUserNotes(userNotes, picked, userNotesBudget,
+                                source == null ? null : source.Include) : "";
                         }
                     }
                     var prompt = NotesPrompt.Build(new MeetingNotes(), lines, 0, language, true, names, template, start,
@@ -256,7 +258,7 @@ internal static class NotesBatch
             level = await Run(groups, true, groups.Count == 1, mergeRound++);
         }
         ct.ThrowIfCancellationRequested();
-        return NotesPrompt.Parse(level[0], times, startTime, template, userNoteTimes)!;
+        return NotesPrompt.Parse(level[0], times, startTime, template, userNoteTimes, source?.Included)!;
     }
 
     private static async Task<string?> CondensePartialAsync(

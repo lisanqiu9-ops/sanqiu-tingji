@@ -236,7 +236,11 @@ public sealed class UpdateWindow : Window
         bar.Value = 100;
         UiText.Set(status, "Text", () => L.T("下载完成，正在安装，三秋听记会自动重新打开…"));
         await Task.Delay(600);
-        ((App)Application.Current).RestartToUpdate();
+        if (!((App)Application.Current).RestartToUpdate())
+        {
+            downloading = false;
+            Close();
+        }
     }
 
     /// Developer snapshot: the box with sample notes, not shown.

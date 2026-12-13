@@ -1,3 +1,4 @@
+using SanqiuTingji.Localization;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
@@ -435,7 +436,7 @@ public sealed class NotesCompareWindow : Window
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        var stale = BuildStaleBadge();
+        var stale = new Border();
         stale.Margin = new Thickness(7, 0, 0, 0);
         stale.Visibility = Visibility.Collapsed;
         metaRow.Children.Add(meta);
@@ -473,7 +474,7 @@ public sealed class NotesCompareWindow : Window
         var right = versionState.Find(rightVersionId) ?? versionState.Versions[^1];
         var activeId = versionState.ActiveVersionId;
         var busy = model.NotesRunFor(SessionId) != null || model.Notes.GeneratingId == SessionId;
-        var transcriptHash = SessionStore.ComputeSourceHash(snap.Lines, snap.UserNotes);
+        var source = new NoteSourceCheck(snap);
 
         // Pickers
         fillingPickers = true;
@@ -485,9 +486,9 @@ public sealed class NotesCompareWindow : Window
         var leftWords = left.ApproxWordCount();
         var rightWords = right.ApproxWordCount();
         ApplyColumnHead(leftHeadCard, leftActionHost, leftMetaText, leftStaleTag, leftMetricsPanel,
-            left, right, leftWords, rightWords, left.Id == activeId, isLeft: true, busy, transcriptHash);
+            left, right, leftWords, rightWords, left.Id == activeId, isLeft: true, busy, source);
         ApplyColumnHead(rightHeadCard, rightActionHost, rightMetaText, rightStaleTag, rightMetricsPanel,
-            right, left, rightWords, leftWords, right.Id == activeId, isLeft: false, busy, transcriptHash);
+            right, left, rightWords, leftWords, right.Id == activeId, isLeft: false, busy, source);
 
         // Render each side cleanly in its own template order without injecting fake empty placeholder cards.
         var names = SpeakerLabels.Names(snap);
@@ -532,7 +533,7 @@ public sealed class NotesCompareWindow : Window
     private void ApplyColumnHead(
         Border card, ContentControl actionHost, TextBlock metaText, Border staleTag, WrapPanel metricsPanel,
         NoteVersion self, NoteVersion other, int selfWords, int otherWords,
-        bool isActive, bool isLeft, bool busy, string transcriptHash)
+        bool isActive, bool isLeft, bool busy, NoteSourceCheck source)
     {
         if (isActive)
         {
@@ -580,7 +581,9 @@ public sealed class NotesCompareWindow : Window
         var dur = self.FormatDuration();
         if (dur.Length > 0) parts.Add(self.SourceKind == NoteVersionSource.Workshop ? dur : $"耗时 {dur}");
         metaText.Text = string.Join(" · ", parts);
-        staleTag.Visibility = self.IsTranscriptStale(transcriptHash) ? Visibility.Visible : Visibility.Collapsed;
+        var status = self.GetSourceStatus(source);
+        staleTag.Child = status == NoteSourceStatus.Current ? null : BuildSourceBadge(status);
+        staleTag.Visibility = staleTag.Child == null ? Visibility.Collapsed : Visibility.Visible;
 
         metricsPanel.Children.Clear();
         metricsPanel.Children.Add(BuildMetricPill($"议题 {self.Notes.Topics.Count}", self.Notes.Topics.Count > other.Notes.Topics.Count));
@@ -901,24 +904,22 @@ public sealed class NotesCompareWindow : Window
         },
     };
 
-    internal static Border BuildStaleBadge(bool hasUserNotes = false) => new()
+    internal static Border BuildSourceBadge(NoteSourceStatus status) => UiText.Bind(new Border()
     {
         Background = new SolidColorBrush(Color.FromArgb(0x20, 0xFF, 0x95, 0x00)),
         BorderBrush = new SolidColorBrush(Color.FromArgb(0x4C, 0xFF, 0x95, 0x00)),
         BorderThickness = new Thickness(1),
         CornerRadius = new CornerRadius(999),
         Padding = new Thickness(7, 1, 7, 1),
-        ToolTip = hasUserNotes
-            ? "生成此版本后，会议逐字稿或「我的手记」有新增或修改（仅提示，不强制重新生成）"
-            : "生成此版本后，会议逐字稿有新增纠错或修改（仅提示，不强制重新生成）",
-        Child = new TextBlock
+        Child = UiText.Bind(new TextBlock
         {
-            Text = hasUserNotes ? "原文/手记有更新" : "逐字稿有更新",
             FontSize = 10.5,
             FontWeight = FontWeights.SemiBold,
             Foreground = new SolidColorBrush(Color.FromRgb(0xA8, 0x5B, 0x00)),
-        },
-    };
+        }, ("Text", () => L.T(status == NoteSourceStatus.Unknown ? "来源未核实" : "原文或手记已变更"))),
+    }, ("ToolTip", () => L.T(status == NoteSourceStatus.Unknown
+        ? "此版本缺少生成时的来源记录，无法核实手记编号。"
+        : "生成此版本后，逐字稿或手记有变更。可重新生成纪要。")));
 
     internal static string BuildVersionTooltip(NoteVersion v, bool isActive)
     {

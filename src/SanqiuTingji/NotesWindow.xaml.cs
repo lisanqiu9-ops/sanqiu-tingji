@@ -1,3 +1,4 @@
+using SanqiuTingji.Audio;
 using SanqiuTingji.Localization;
 using System.Collections.ObjectModel;
 using System.Windows;
@@ -40,9 +41,10 @@ public partial class NotesWindow : Window
             if (e.ButtonState == MouseButtonState.Pressed) DragMove();
         };
         SubBar.SizeChanged += (_, _) => FitSubBar();
-        model.LineChanged += OnLine;
-        // Speaker names change labels on lines already shown.
-        model.Store.Changed += () => Dispatcher.BeginInvoke(() => OnLine(""));
+        // A single recognition/translation update can raise both events. Sync the latest
+        // stream only once after higher-priority input has been processed.
+        model.LineChanged += _ => QueueLineSync();
+        model.Store.Changed += QueueLineSync;
         model.Subtitle += OnSubtitle;
         model.StateChanged += RenderTranslate;
         clock.Tick += (_, _) => Tick();
@@ -76,8 +78,8 @@ public partial class NotesWindow : Window
 
     public void ApplyCapturable()
     {
-        Native.SetCapturable(this, !model.Settings.HideFromCaptures);
-        RenderPrivacyToggle(model.Settings.HideFromCaptures);
+        var hidden = model.Settings.HideFromCaptures;
+        RenderPrivacyToggle(hidden, Native.SetCapturable(this, !hidden));
         FitSubBar();
     }
 
@@ -95,25 +97,27 @@ public partial class NotesWindow : Window
     private static readonly Brush PrivacyOffBorder = FrozenA(0x1E, 0x16, 0x28, 0x4C);
     private static readonly Brush PrivacyOffFg = FrozenA(0xFF, 0x6B, 0x72, 0x80);
 
-    private void RenderPrivacyToggle(bool hidden)
+    private void RenderPrivacyToggle(bool hidden, bool applied = true)
     {
-        PrivacyBtn.Background = hidden ? PrivacyOnBg : PrivacyOffBg;
-        PrivacyBtn.BorderBrush = hidden ? PrivacyOnBorder : PrivacyOffBorder;
-        var fg = hidden ? PrivacyOnFg : PrivacyOffFg;
+        var protectedNow = hidden && applied;
+        PrivacyBtn.Background = protectedNow ? PrivacyOnBg : PrivacyOffBg;
+        PrivacyBtn.BorderBrush = protectedNow ? PrivacyOnBorder : PrivacyOffBorder;
+        UiText.Set(SharedText, "Text", () => L.T(Native.CaptureStatus(hidden, applied)));
+        var fg = !applied ? Theme.Danger : protectedNow ? PrivacyOnFg : PrivacyOffFg;
         SharedText.Foreground = fg;
         EyeContour.Stroke = fg;
         EyePupil.Fill = fg;
         EyeSlash.Stroke = fg;
-        EyeSlash.Visibility = hidden ? Visibility.Visible : Visibility.Collapsed;
-        PrivacyBtn.ToolTip = hidden
-            ? "已开启防共享（亮起）：截图、录屏和屏幕共享时对方看不到本窗口；点击关闭"
-            : "未开启防共享：当前共享屏幕时对方可见；点击亮起后对方将看不到本窗口";
+        EyeSlash.Visibility = protectedNow ? Visibility.Visible : Visibility.Collapsed;
+        UiText.Set(PrivacyBtn, "ToolTip", () => L.T(!applied ? "系统未确认共享设置，请先检查共享画面。"
+            : hidden ? "已开启防共享，点击允许共享此窗口。" : "共享时此窗口可见，点击开启防共享。"));
     }
 
     private void FitSubBar()
     {
         if (SubBar.ActualWidth <= 0) return;
-        SharedText.Visibility = SubBar.ActualWidth < 310 ? Visibility.Collapsed : Visibility.Visible;
+        // Drop the line count before hiding the only privacy warning on a narrow panel.
+        LinesCountText.Visibility = SubBar.ActualWidth < 310 ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void PlaceTopRight()
@@ -124,9 +128,21 @@ public partial class NotesWindow : Window
         Top = area.Top + 24;
     }
 
-    /// Opened from the tray with no meeting going: waits until 开始收听.
+    private bool HasRejectedJot => sessionId != null && model.RejectedMemo(sessionId, AppModel.QuickDraft) != null;
+
+    internal bool CanStartNextMeeting()
+    {
+        if (!HasRejectedJot) return true;
+        Show();
+        if (!Dialog.Confirm(this, L.T("有一条速记未保存"), L.T("取消可返回原会议重试或复制速记。继续将丢弃本条速记。"),
+                L.T("丢弃并继续"), danger: true, defaultCancel: true)) return false;
+        QuickJotBox.Clear();
+        return true;
+    }
+
     public void ShowReady()
     {
+        if (HasRejectedJot) { Show(); return; }
         var first = !placed;
         if (first)
         {
@@ -179,6 +195,7 @@ public partial class NotesWindow : Window
             sessionId = model.LiveSessionId;
             lines.Clear();
             QuickJotBox.Text = "";
+            UiText.Set(EmptyHint, "Text", () => L.T("电脑里有人说话时，实时听记会一句句出现在这里。"));
             UpdateLineCount();
             LivePanel.Visibility = Visibility.Collapsed;
             EndBanner.Visibility = Visibility.Collapsed;
@@ -193,7 +210,7 @@ public partial class NotesWindow : Window
         if (!wasVisible) Motion.PopIn(PanelShell, offsetY: -10, fromScale: 0.97, ms: 230);
     }
 
-    /// Developer snapshot: show the live transcript lines (privacy toggle off by default).
+    /// Developer snapshot: explicitly preview the share-visible state.
     public void Preview(string id)
     {
         sessionId = id;
@@ -209,7 +226,7 @@ public partial class NotesWindow : Window
         RenderPrivacyToggle(hidden: false);
     }
 
-    /// Developer snapshot: show the 对方看不到 quick toggle in its active (lit) state.
+    /// Developer snapshot: preview the same panel with protection enabled.
     public void PreviewShared()
     {
         RenderPrivacyToggle(hidden: true);
@@ -282,16 +299,36 @@ public partial class NotesWindow : Window
     public void OnStopped()
     {
         clock.Stop();
-        var autoNotes = model.Settings.AutoCliNotesOnEnd && (model.ActiveCliReady || model.ActiveCloudReady);
-        ApplyPill(PillState.Saved, autoNotes ? "已保存 · 整理纪要中" : "已保存", null);
+        if (ReadyPanel.Visibility == Visibility.Visible || sessionId == null) return;
+        RenderSaveState(sessionId);
         StopBtn.Visibility = Visibility.Collapsed;
         StartBtn.Visibility = Visibility.Visible;
         LivePanel.Visibility = Visibility.Collapsed;
         EndBanner.Visibility = Visibility.Collapsed;
-        var kept = sessionId != null && model.Store.Get(sessionId) != null;
+        var kept = model.Store.Get(sessionId) != null || HasRejectedJot;
         QuickJotDock.Visibility = kept ? Visibility.Visible : Visibility.Collapsed;
         if (kept) UpdateQuickJotClock();
         else ExitJotInput(restoreForeground: false);
+    }
+
+    private void RenderSaveState(string id)
+    {
+        var s = model.Store.Get(id);
+        var status = model.RecordingFor(id);
+        var label = status switch
+        {
+            RecordingStatus.Failed => "原声录制异常",
+            RecordingStatus.RetryPending => "原声待恢复",
+            _ when s == null => "无内容，未保存",
+            _ when model.Store.HasFailedSave(id) => "记录待保存",
+            _ when model.HasRejectedMemo(id) => "有手记尚未保存",
+            RecordingStatus.Saving => "正在保存原声",
+            _ when !s.HasContent => s.HasAudio ? "原声已保存" : "无内容，未保存",
+            _ => "已保存",
+        };
+        ApplyPill(label is "已保存" or "原声已保存" ? PillState.Saved : PillState.Idle, label, null);
+        if (lines.Count == 0) UiText.Set(EmptyHint, "Text", () => L.T(s == null ? "本场没有可保留的内容。"
+            : s.HasAudio ? "本场没有转写内容，可在会议记录中回放原声。" : "本场没有转写内容。"));
     }
 
     private void Tick()
@@ -376,6 +413,11 @@ public partial class NotesWindow : Window
     private void QuickJotBox_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
     {
         var text = QuickJotBox.Text;
+        if (sessionId is { } id)
+        {
+            model.TrackMemoDraft(id, AppModel.QuickDraft, text);
+            if (string.IsNullOrWhiteSpace(text)) QuickJotError.Visibility = Visibility.Collapsed;
+        }
         QuickJotPlaceholder.Visibility = string.IsNullOrEmpty(text) ? Visibility.Visible : Visibility.Collapsed;
         QuickJotSendBtn.IsEnabled = !string.IsNullOrWhiteSpace(text) && sessionId != null;
     }
@@ -415,13 +457,17 @@ public partial class NotesWindow : Window
             return;
         }
         double? atSec = model.IsListening && model.LiveSessionId == id ? model.ElapsedSeconds : null;
+        if (model.RejectedMemo(id, AppModel.QuickDraft) is { } draft && (draft.Attempted || atSec == null)) atSec = draft.Time;
         var saved = model.Store.AddUserNote(id, text, atSec);
-        if (saved != null)
+        if (saved == null)
         {
-            QuickJotBox.Text = "";
-            OnLine(id);
-            LinesScroll.ScrollToEnd();
+            model.SetRejectedMemo(id, AppModel.QuickDraft, QuickJotBox.Text, atSec);
+            QuickJotError.Visibility = Visibility.Visible;
+            return;
         }
+        QuickJotBox.Text = "";
+        OnLine(id);
+        LinesScroll.ScrollToEnd();
         if (restoreFocus) ExitJotInput(restoreForeground: true);
     }
 
@@ -449,21 +495,40 @@ public partial class NotesWindow : Window
         }, hideFromCaptures: model.Settings.HideFromCaptures);
     }
 
+    private int lineSyncQueued;
+    private void QueueLineSync()
+    {
+        if (Interlocked.Exchange(ref lineSyncQueued, 1) != 0) return;
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
+        {
+            Interlocked.Exchange(ref lineSyncQueued, 0);
+            OnLine("");
+        }));
+    }
+
     private void OnLine(string id)
     {
         if (sessionId == null) return;
         var atBottom = LinesScroll.VerticalOffset >= LinesScroll.ScrollableHeight - 30;
         if (model.Store.Snapshot(sessionId) is { } s) LineVM.SyncLiveStream(lines, s, model.Settings.TranslationOn, model.Meeting is { } m ? m.Shown : null);
+        else if (!model.IsListening && !HasRejectedJot)
+        {
+            // The user can delete the meeting while its stopped panel is still open.
+            lines.Clear();
+            QuickJotBox.Clear();
+            QuickJotError.Visibility = QuickJotDock.Visibility = Visibility.Collapsed;
+        }
         EmptyHint.Visibility = lines.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         UpdateLineCount();
         UpdateQuickJotClock();
+        if (!model.IsListening && StartBtn.Visibility == Visibility.Visible) RenderSaveState(sessionId);
         if (atBottom) LinesScroll.ScrollToEnd();
     }
 
     private void UpdateLineCount()
     {
-        var lineCount = lines.Count(x => !x.IsUserNote);
         var noteCount = lines.Count(x => x.IsUserNote);
+        var lineCount = lines.Count - noteCount;
         if (lineCount == 0 && noteCount == 0) { LinesCountText.Text = ""; return; }
         var parts = new List<string>(2);
         if (lineCount > 0) parts.Add($"{lineCount} 句");

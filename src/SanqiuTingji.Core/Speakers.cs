@@ -600,7 +600,11 @@ public static class SpeakerLabels
     /// Line id → 1-based speaker number; lines without one show as 对方.
     public static Dictionary<string, int> Numbers(IReadOnlyList<TranscriptLine> lines)
     {
-        var number = VoiceNumbers(lines);
+        return Numbers(lines, VoiceNumbers(lines));
+    }
+
+    private static Dictionary<string, int> Numbers(IReadOnlyList<TranscriptLine> lines, Dictionary<int, int> number)
+    {
         var outp = new Dictionary<string, int>();
         foreach (var l in lines)
             if (l.Speaker == "them" && l.Voice is { } v && number.TryGetValue(v, out var n)) outp[l.Id] = n;
@@ -608,11 +612,13 @@ public static class SpeakerLabels
     }
 
     /// Speaker number → name: the user's, else the AI's guess (unless the user turned it down).
-    public static Dictionary<int, string> Names(Session s)
+    public static Dictionary<int, string> Names(Session s) => Names(s, null);
+
+    private static Dictionary<int, string> Names(Session s, Dictionary<int, int>? voiceNumbers)
     {
         var outp = new Dictionary<int, string>();
         if (s.VoiceNames == null && s.VoiceGuesses == null) return outp;
-        foreach (var (v, n) in VoiceNumbers(s.Lines))
+        foreach (var (v, n) in voiceNumbers ?? VoiceNumbers(s.Lines))
         {
             if (s.VoiceNames?.TryGetValue(v.ToString(), out var mine) == true)
             {
@@ -704,9 +710,13 @@ public static class SpeakerLabels
     /// Unnamed speakers remain separate so nothing is merged accidentally.
     public static List<SpeakerGroup> Groups(Session s)
     {
-        var voiceNumbers = VoiceNumbers(s.Lines);
+        var voices = VoiceNumbers(s.Lines);
+        return Groups(s, voices, Names(s, voices));
+    }
+
+    private static List<SpeakerGroup> Groups(Session s, Dictionary<int, int> voiceNumbers, Dictionary<int, string> names)
+    {
         if (voiceNumbers.Count == 0) return [];
-        var names = Names(s);
         var lineCounts = new Dictionary<int, int>();
         foreach (var l in s.Lines)
             if (l.Speaker == "them" && l.Voice is { } v)
@@ -745,13 +755,23 @@ public static class SpeakerLabels
     }
 
     /// Maps each raw speaker number to its unified color number (merged same-name speakers share one color).
-    public static Dictionary<int, int> ColorNumbers(Session s)
+    public static Dictionary<int, int> ColorNumbers(Session s) => ColorNumbers(Groups(s));
+
+    private static Dictionary<int, int> ColorNumbers(List<SpeakerGroup> groups)
     {
         var map = new Dictionary<int, int>();
-        foreach (var g in Groups(s))
+        foreach (var g in groups)
             foreach (var (_, num) in g.Members)
                 map[num] = g.ColorNumber;
         return map;
+    }
+
+    /// Resolve the display threshold once per refresh, not separately for every label and color.
+    public static (Dictionary<string, int> Numbers, Dictionary<int, string> Names, Dictionary<int, int> Colors) ForDisplay(Session s)
+    {
+        var voices = VoiceNumbers(s.Lines);
+        var names = Names(s, voices);
+        return (Numbers(s.Lines, voices), names, ColorNumbers(Groups(s, voices, names)));
     }
 }
 
@@ -839,16 +859,15 @@ public static class SpeakerNameGuess
     }
 }
 
-/// Asks the AI for names on its own: once two voices are on show, again every 20 lines, and once more
-/// when the meeting ends. Guesses go into the meeting (`Session.VoiceGuesses`); the user corrects.
-public sealed class SpeakerNamer(AiClient ai, SessionStore store)
+/// Optional inference, distinct from on-device voice numbering. Recheck consent after queueing.
+public sealed class SpeakerNamer(AiClient ai, SessionStore store, Func<bool>? allowed = null)
 {
     private readonly Dictionary<string, int> askedAt = new();
     private readonly HashSet<string> busy = [];
 
     public void Guess(string id, bool force = false)
     {
-        if (!ai.HasKey || store.Get(id) is not { } s) return;
+        if (allowed?.Invoke() != true || !ai.HasKey || store.Get(id) is not { } s) return;
         lock (busy)
         {
             if (busy.Contains(id)) return;
@@ -865,7 +884,9 @@ public sealed class SpeakerNamer(AiClient ai, SessionStore store)
             {
                 var snapshot = new Session { Id = s.Id, Lines = store.LinesOf(id), VoiceNames = s.VoiceNames, VoiceGuesses = s.VoiceGuesses };
                 if (SpeakerNameGuess.Content(snapshot) is not { } content) return;
-                var reply = await ai.Chat(content, SpeakerNameGuess.Instruction, AiClient.Priority.Notes, json: true, maxTokens: 400);
+                var reply = await ai.Chat(content, SpeakerNameGuess.Instruction, AiClient.Priority.Notes, json: true,
+                    maxTokens: 400, canSend: allowed);
+                if (!allowed()) return;
                 var (found, refuted) = SpeakerNameGuess.Read(reply, snapshot);
                 if (found.Count == 0 && refuted.Count == 0) return;
                 store.Mutate(id, x =>

@@ -58,8 +58,11 @@ public partial class SubtitleWindow : Window
 
     public void ApplyCapturable()
     {
-        Native.SetCapturable(this, !model.Settings.HideFromCaptures);
-        Shared.Visibility = model.Settings.HideFromCaptures ? Visibility.Visible : Visibility.Collapsed;
+        var hidden = model.Settings.HideFromCaptures;
+        var applied = Native.SetCapturable(this, !hidden);
+        UiText.Set(SharedText, "Text", () => L.T(Native.CaptureStatus(hidden, applied)));
+        SharedText.Foreground = applied ? System.Windows.Media.Brushes.White : System.Windows.Media.Brushes.Orange;
+        Shared.Visibility = Visibility.Visible;
     }
 
     public void ShowNoFocus()

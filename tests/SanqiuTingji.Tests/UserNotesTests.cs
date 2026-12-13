@@ -13,6 +13,21 @@ public sealed class UserNotesTests
         return dir;
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("duplicate")]
+    public void AmbiguousLegacyIdsNeverEditOrDeleteAnotherMemo(string key)
+    {
+        using var folder = Directory.CreateTempSubdirectory("memo-id-").AsTempFolder();
+        var store = new SessionStore(folder.FullName);
+        var id = store.Begin().Id;
+        store.Mutate(id, s => s.UserNotes = [new() { Id = key, Text = "甲" }, new() { Id = key, Text = "乙" }]);
+        store.End();
+        Assert.False(store.UpdateUserNote(id, key, "丙"));
+        Assert.False(store.DeleteUserNote(id, key));
+        Assert.Equal(new[] { "甲", "乙" }, new SessionStore(folder.FullName).UserNotesOf(id).Select(n => n.Text));
+    }
+
     [Fact]
     public void UserNotesCrudPersistsAndReloadsCleanly()
     {

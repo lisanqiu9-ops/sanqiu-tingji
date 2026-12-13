@@ -100,6 +100,57 @@ public sealed class AppModel
     public double ElapsedSeconds => Meeting?.ElapsedSeconds ?? 0;
     public void SetPaused(bool paused) => Meeting?.SetPaused(paused);
     public string? LiveSessionId => Meeting?.SessionId;
+    // Background processing can finish after a new meeting starts. Never share a global result across sessions.
+    private readonly Dictionary<string, RecordingStatus> recordingStatus = [];
+    public RecordingStatus RecordingFor(string id) => recordingStatus.GetValueOrDefault(id);
+
+    private void OnRecordingStatus(string id, RecordingStatus status) => Ui(() =>
+    {
+        if (status is RecordingStatus.Saving or RecordingStatus.RetryPending or RecordingStatus.Failed)
+            recordingStatus[id] = status;
+        else recordingStatus.Remove(id);
+        if (status == RecordingStatus.RetryPending) Say(L.T("原声暂未保存。请检查空间和权限，重启听记后会自动重试。"));
+        if (status == RecordingStatus.Failed) Say(L.T("原声录制异常，录音可能缺失或不完整。请检查磁盘空间或写入权限。"));
+        StateChanged?.Invoke();
+    });
+    // Unsubmitted and rejected edits live only in this process, outside AI/export snapshots.
+    internal sealed record MemoDraft(string Text, double? Time, bool Attempted);
+    private readonly Dictionary<(string Session, string Slot), MemoDraft> memoDrafts = [];
+    internal const string QuickDraft = "quick", MainDraft = "main";
+    internal bool HasRejectedMemos => memoDrafts.Count != 0;
+    internal bool HasRejectedMemo(string id) => memoDrafts.Keys.Any(k => k.Session == id);
+    internal MemoDraft? RejectedMemo(string id, string slot) => memoDrafts.GetValueOrDefault((id, slot));
+
+    internal void TrackMemoDraft(string id, string slot, string? text)
+    {
+        var previous = RejectedMemo(id, slot);
+        if (previous?.Text == text) return;
+        var attempted = previous?.Attempted == true;
+        double? at = attempted ? previous!.Time : IsListening && LiveSessionId == id ? ElapsedSeconds : previous?.Time;
+        SetRejectedMemo(id, slot, string.IsNullOrWhiteSpace(text) ? null : text, at, attempted);
+    }
+
+    internal void SetRejectedMemo(string id, string slot, string? text, double? time = null, bool attempted = true)
+    {
+        var hadDraft = HasRejectedMemo(id);
+        if (text == null) memoDrafts.Remove((id, slot));
+        else memoDrafts[(id, slot)] = new(text, time, attempted);
+        var hasDraft = HasRejectedMemo(id);
+        if (hasDraft == hadDraft) return;
+        Store.RetainForRetry(id, hasDraft);
+        if (!IsListening) ui.BeginInvoke(() => StateChanged?.Invoke());
+    }
+
+    internal void ForgetDeletedAudio(string id) => recordingStatus.Remove(id);
+
+    internal void ForgetDeletedMeeting(string id)
+    {
+        ForgetDeletedAudio(id);
+        CancelPolish(id);
+        reviews.Remove(id);
+        foreach (var key in memoDrafts.Keys.Where(k => k.Session == id).ToArray()) memoDrafts.Remove(key);
+    }
+
     public bool CliBridgeReady => CliBridge.FromSettings(Settings).IsReady;
     public bool ActiveCliReady => Settings.AiMode == AiEngineMode.LocalCli && CliBridgeReady;
     public bool ActiveCloudReady => Settings.AiMode == AiEngineMode.CloudApi && Ai.HasKey;
@@ -152,7 +203,39 @@ public sealed class AppModel
         PolishChanged?.Invoke();
     }
 
-    public async Task<TranscriptPolish.PolishResult> PolishTranscriptAsync(string sessionId, CancellationToken ct = default)
+    // Keep review/retry material in memory only. A retry cannot move a prompt from a
+    // local CLI to the cloud or to a different destination after a settings change.
+    internal sealed record PolishTarget(string? Id, string? Preset, string? Url, string? Model, CliBridgeConfig? Cli);
+    private PolishTarget CurrentPolishTarget()
+    {
+        if (Settings.AiMode == AiEngineMode.LocalCli) return new(null, null, null, null, CliBridge.FromSettings(Settings));
+        var p = Ai.Current;
+        return new(p?.Id, p?.Preset, p?.BaseUrl, p?.Model, null);
+    }
+
+    internal sealed class PolishReview(PolishTarget target)
+    {
+        internal PolishTarget Target { get; } = target;
+        internal Queue<TranscriptPolish.PolishSuggestion> Pending { get; } = new();
+        internal TranscriptPolish.PolishRetry? Retry { get; set; }
+        internal int Failed { get; set; }
+    }
+    private readonly Dictionary<string, PolishReview> reviews = [];
+    internal PolishReview? ReviewFor(string id) => reviews.GetValueOrDefault(id);
+
+    internal TranscriptPolish.PolishChangeResult? DecidePolish(string id, TranscriptPolish.PolishSuggestion shown, bool accept)
+    {
+        ui.VerifyAccess();
+        if (PolishRunFor(id) != null || ReviewFor(id) is not { } review ||
+            !review.Pending.TryPeek(out var next) || next != shown) return null;
+        var result = accept ? TranscriptPolish.ApplySuggestion(Store, id, next) : null;
+        review.Pending.Dequeue();
+        if (review.Pending.Count == 0 && review.Retry == null) reviews.Remove(id);
+        PolishChanged?.Invoke();
+        return result;
+    }
+
+    public async Task<TranscriptPolish.PolishResult> PolishTranscriptAsync(string sessionId, CancellationToken ct = default, bool retryFailed = false)
     {
         ui.VerifyAccess();
         if (polishRuns.ContainsKey(sessionId))
@@ -163,6 +246,11 @@ public sealed class AppModel
         if (mode == AiEngineMode.LocalCli && !CliBridgeReady)
             return new(false, 0, 0, 0, L.T("本地 CLI 未配置，请前往设置。"));
 
+        var target = CurrentPolishTarget();
+        var previous = ReviewFor(sessionId);
+        var retry = retryFailed ? previous?.Retry : null;
+        if (retryFailed && (retry == null || previous?.Target != target))
+            return new(false, 0, 0, 0, L.T("精校结果已过期，请重新精校。"));
         using var run = new PolishRun(mode, ct);
         polishRuns.Add(sessionId, run);
         var token = run.Source.Token;
@@ -181,12 +269,14 @@ public sealed class AppModel
                 PolishChanged?.Invoke();
             });
 
-            Func<string, CancellationToken, Task<string>> runner;
+            if (CurrentPolishTarget() != target || Store.Get(sessionId) == null)
+                return new(false, 0, 0, 0, L.T("精校结果已过期，请重新精校。"));
+            Func<string, Func<bool>, CancellationToken, Task<string>> runner;
             int maxChunkChars;
             if (mode == AiEngineMode.CloudApi)
             {
                 maxChunkChars = TranscriptPolish.DefaultCloudChunkChars;
-                runner = (prompt, c) => Ai.Chat(
+                runner = (prompt, stillCurrent, c) => Ai.Chat(
                     prompt,
                     "Output only the strict JSON object with the edits array.",
                     AiClient.Priority.Notes,
@@ -195,20 +285,31 @@ public sealed class AppModel
                     timeout: TimeSpan.FromSeconds(90),
                     ct: c,
                     temperature: 0.1,
-                    allowThinking: false);
+                    allowThinking: false,
+                    canSend: () => CurrentPolishTarget() == target && stillCurrent());
             }
             else
             {
-                var config = CliBridge.FromSettings(Settings);
+                var config = target.Cli!;
                 if (!config.IsReady) return new(false, 0, 0, 0, L.T("本地 CLI 未配置，请前往设置。"));
                 maxChunkChars = Math.Min(TranscriptPolish.DefaultCliChunkChars, Math.Max(3000, config.RecommendedMaxChunkChars / 2));
                 var cliRunner = CliBridge.CreateRunner(config);
-                runner = (prompt, c) => cliRunner.RunAsync(prompt, c);
+                runner = (prompt, stillCurrent, c) => CurrentPolishTarget() == target && stillCurrent()
+                    ? cliRunner.RunAsync(prompt, c) : throw new InvalidOperationException();
             }
 
-            var result = await Task.Run(() => TranscriptPolish.PolishWithRunnerAsync(
-                Store, sessionId, runner, Glossary, maxChunkChars, Progress, token), token);
-            if (result.Success) Say(result.Message);
+            var result = await Task.Run(() => retry == null
+                ? TranscriptPolish.PolishGuardedAsync(Store, sessionId, runner, Glossary, maxChunkChars, Progress, token)
+                : TranscriptPolish.RetryGuardedAsync(Store, sessionId, retry, runner, Progress, token), token);
+            if (Store.Get(sessionId) != null)
+            {
+                var review = retry == null ? new PolishReview(target) : previous!;
+                foreach (var suggestion in result.Suggestions) review.Pending.Enqueue(suggestion);
+                review.Retry = result.Retry;
+                review.Failed = result.Retry?.ChunkCount ?? 0;
+                if (review.Pending.Count == 0 && review.Retry == null) reviews.Remove(sessionId);
+                else reviews[sessionId] = review;
+            }
             return result;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -228,15 +329,14 @@ public sealed class AppModel
         }
     }
 
-    public int RestorePolishedTranscript(string sessionId)
+    internal TranscriptPolish.PolishChangeResult UndoPolish(string sessionId)
     {
-        var count = TranscriptPolish.RestoreOriginal(Store, sessionId);
-        if (count > 0)
-        {
-            Say(L.F("已还原 {0} 句精校前的原始识别文本", count));
-            PolishChanged?.Invoke();
-        }
-        return count;
+        ui.VerifyAccess();
+        if (PolishRunFor(sessionId) != null) return new(0, 1, false);
+        reviews.Remove(sessionId);
+        var change = TranscriptPolish.UndoLast(Store, sessionId);
+        PolishChanged?.Invoke();
+        return change;
     }
 
     public Task<NotesImportResult> GenerateNotesViaCloudAsync(string sessionId, CancellationToken ct = default) =>
@@ -327,14 +427,26 @@ public sealed class AppModel
         L.SetLanguage(Settings.UiLanguage);
         Imports = new MediaImportQueue(this, ui);
         Notices = new NoticeService(Settings, () => App.Updates.Version);
-        // Recover any unfinalized PCM recordings left behind if the previous run crashed or lost power.
+        Store.SaveFailed += id => Ui(() =>
+        {
+            if (!Store.HasFailedSave(id)) return;
+            Say(L.T("会议记录未写入磁盘，正在自动重试。请检查磁盘空间或写入权限。"));
+            StateChanged?.Invoke();
+        });
         if (!preview && System.IO.Directory.Exists(Paths.Recordings))
         {
+            var recoverLegacy = Settings.SaveMeetingAudio;
             _ = Task.Run(() =>
             {
-                var report = MeetingAudioStore.RecoverInterruptedRecordings(Store, Paths.Recordings);
-                if (report.RecoveredCount > 0)
-                    Ui(() => Toast?.Invoke($"已自动恢复 {report.RecoveredCount} 场异常中断会议的原始录音"));
+                var report = MeetingAudioStore.RecoverInterruptedRecordings(Store, Paths.Recordings, recoverLegacy);
+                Ui(() =>
+                {
+                    if (report.RecoveredCount > 0) Say(L.F("已恢复 {0} 场会议录音。", report.RecoveredCount));
+                    if (report.FailedCount == 0) return;
+                    foreach (var id in report.FailedSessionIds) recordingStatus[id] = RecordingStatus.RetryPending;
+                    Say(L.F("{0} 场录音仍待恢复。请检查空间和权限后重启听记。", report.FailedCount));
+                    StateChanged?.Invoke();
+                });
             });
         }
         if (!preview)
@@ -343,10 +455,11 @@ public sealed class AppModel
             noticeTimer = new System.Threading.Timer(_ => _ = RefreshNoticesQuietlyAsync(), null,
                 TimeSpan.FromSeconds(10), TimeSpan.FromHours(6));
         }
-        Ai.Provider = Settings.ActiveProvider;
+        // Keep the API configuration for later, but never expose it to meeting engines in CLI mode.
+        Ai.Provider = Settings.CloudProvider;
         Ai.Refresh();
-        Translator = new TranslationService(Ai);
-        // Never auto-call cloud AI mid-meeting: notes are generated on explicit user trigger (or optional end-of-meeting).
+        Translator = new TranslationService(Ai) { CanSend = () => Settings.TranslationOn };
+        // Live notes stay disabled; translation and speaker inference have independent consent.
         Notes = new NotesEngine(Ai, Store) { Template = TemplateFor, Terms = Glossary, Live = () => false };
         Translator.Terms = Glossary;
         Glossary.DialectTolerance = Settings.GlossaryDialectTolerance;
@@ -394,10 +507,11 @@ public sealed class AppModel
             return finder.Find(samples, heard.SentenceEnds());
         };
         var meeting = new MeetingController(Settings, Store, Translator, Notes, listen, SystemLanguages,
-            tagger, new SpeakerNamer(Ai, Store));
+            tagger, new SpeakerNamer(Ai, Store, () => Settings.CanGuessSpeakerNames));
         meeting.SubtitleChanged += s => Ui(() => Subtitle?.Invoke(s));
         meeting.LineChanged += id => Ui(() => LineChanged?.Invoke(id));
         meeting.StateChanged += () => Ui(() => StateChanged?.Invoke());
+        meeting.RecordingStatusChanged += OnRecordingStatus;
         meeting.Error += m => Ui(() => Toast?.Invoke(m));
         meeting.EndPending += p => Ui(() => EndPending?.Invoke(p));
         meeting.Redo = (slice, lines, step) => Prints() is { } vp ? MeetingRedo.Run(slice, lines, vp.Embed, rec.Recognize, step) : null;
@@ -475,9 +589,8 @@ public sealed class AppModel
     {
         if (Settings.TranslationOn == on) return;
         Settings.TranslationOn = on;
-        Settings.Save();
+        SaveSettings();
         if (on) Meeting?.TranslationResumed();
-        StateChanged?.Invoke();
     }
 
     /// Who said a line of the live meeting ("发言人 2", a name, or 发言人) and their number, if shown.
@@ -504,7 +617,8 @@ public sealed class AppModel
         if (suspects.Count == 0) return null;
         var terms = Glossary.ActiveTerms(template);
         var reply = await Ai.Chat(GlossaryAiCheck.Prompt(text, suspects, terms), "Judge each word.", AiClient.Priority.Notes,
-            json: true, maxTokens: 300, timeout: TimeSpan.FromSeconds(20), temperature: 0);
+            json: true, maxTokens: 300, timeout: TimeSpan.FromSeconds(20), temperature: 0,
+            canSend: () => Settings.GlossaryAiCheck && Settings.GlossaryOn);
         var fixes = GlossaryAiCheck.Corrections(reply, suspects);
         Log.Debug($"glossary: AI check on {suspects.Count} suspect(s), {(fixes == null ? "no change taken" : $"{fixes.Count} correction(s)")}");
         return fixes;
@@ -528,6 +642,7 @@ public sealed class AppModel
             {
                 if (!l.Src.Contains(heard)) continue;
                 count += Glossary.CountOf(l.Src, heard);
+                l.ManuallyEdited = true;
                 l.Src = l.Src.Replace(heard, right);
                 l.Fixes = LineFix.Merge(l.Fixes, [new LineFix { From = heard, To = right }]);
                 changed.Add(l);
@@ -592,6 +707,7 @@ public sealed class AppModel
                     {
                         if (!l.Src.Contains(from)) continue;
                         total += Glossary.CountOf(l.Src, from);
+                        l.ManuallyEdited = true;
                         l.Src = l.Src.Replace(from, newName);
                         l.Fixes = LineFix.Merge(l.Fixes, [new LineFix { From = from, To = newName }]);
                     }
@@ -668,7 +784,7 @@ public sealed class AppModel
 
     public void SaveSettings()
     {
-        Settings.Save();
+        if (!Settings.TrySave()) Say(L.T("设置仅本次生效，请检查磁盘空间或写入权限。"));
         StateChanged?.Invoke();
     }
 

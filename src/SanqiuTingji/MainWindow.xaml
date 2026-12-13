@@ -431,7 +431,7 @@
                         <StackPanel DockPanel.Dock="Top">
                             <!-- Row 1: Pure Editable Meeting Title (clean right margin) -->
                             <TextBox x:Name="TitleBox" Style="{StaticResource TitleField}" FontSize="23" Margin="-7,0,0,0"
-                                     Foreground="{StaticResource Ink}" LostFocus="Title_LostFocus" KeyDown="Title_KeyDown" ToolTip="{local:Loc Key='点击修改标题'}"/>
+                                     Foreground="{StaticResource Ink}" GotKeyboardFocus="Title_GotKeyboardFocus" LostFocus="Title_LostFocus" KeyDown="Title_KeyDown" ToolTip="{local:Loc Key='点击修改标题'}"/>
 
                             <!-- Row 2: Natural Meta Line + Subtle Inline Speakers Link -->
                             <StackPanel Orientation="Horizontal" Margin="0,5,0,15" VerticalAlignment="Center">
@@ -565,7 +565,7 @@
                                     <DockPanel x:Name="SingleVersionStrip" DockPanel.Dock="Top" Visibility="Collapsed" Margin="4,0,10,10">
                                         <TextBlock x:Name="SingleVersionRightHint" DockPanel.Dock="Right" Text="仅 1 个版本 · 再次生成将自动保留本版"
                                                    Foreground="{StaticResource Faint}" FontSize="11.5" VerticalAlignment="Center" Margin="12,0,0,0"/>
-                                        <StackPanel x:Name="SingleVersionLeft" Orientation="Horizontal" VerticalAlignment="Center"/>
+                                        <DockPanel x:Name="SingleVersionLeft" VerticalAlignment="Center"/>
                                     </DockPanel>
 
                                     <!-- Multi-version Liquid Glass capsule bar (shown when 2+ versions exist) -->
@@ -593,6 +593,7 @@
                                                         FontSize="12" Padding="8,4.5" Click="MoreVersion_Click"
                                                         ToolTip="重命名标签、导出此版本或删除此版本"/>
                                             </StackPanel>
+                                            <ContentControl x:Name="VersionSourceBadge" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="5,0,0,0" Visibility="Collapsed"/>
                                             <StackPanel x:Name="VersionChipsHost" Orientation="Horizontal" VerticalAlignment="Center"/>
                                         </DockPanel>
                                     </Border>
@@ -614,23 +615,43 @@
                                                 Padding="18,8,14,8" CornerRadius="16,16,0,0">
                                             <DockPanel LastChildFill="True">
                                                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
-                                                    <Button x:Name="RestorePolishBtn" Content="{local:Loc Key='还原原文'}" Style="{StaticResource GhostBtn}"
-                                                            FontSize="11.5" Padding="9,4" Margin="0,0,6,0" Visibility="Collapsed" Click="RestorePolish_Click"
-                                                            ToolTip="将 AI 精校修改过的句子全部还原为原始语音识别文本"/>
+                                                    <Button x:Name="RestorePolishBtn" Content="{local:Loc Key='撤销精校'}" Style="{StaticResource GhostBtn}"
+                                                            FontSize="11.5" Padding="9,4" Margin="0,0,6,0" Visibility="Collapsed" Click="RestorePolish_Click"/>
+                                                    <Button x:Name="RetryPolishBtn" Style="{StaticResource Btn}" FontSize="11.5" Padding="9,4"
+                                                            Margin="0,0,6,0" Visibility="Collapsed" Click="PolishTranscript_Click"/>
                                                     <Button x:Name="CancelPolishBtn" Content="{local:Loc Key='取消'}" Style="{StaticResource GhostBtn}"
                                                             FontSize="11.5" Padding="9,4" Margin="0,0,6,0" Visibility="Collapsed" Click="CancelPolish_Click"/>
                                                     <Button x:Name="PolishTranscriptBtn" Content="{local:Loc Key='AI 精校'}" Style="{StaticResource SoftPrimaryBtn}"
                                                             FontSize="11.5" Padding="11,4.5" Click="PolishTranscript_Click"
-                                                            ToolTip="仅发送文本给已配置的本地 CLI 或云端大模型，结合词库、手记与上下文修正同音错字和术语（保留原识别文本可一键还原）"/>
+                                                            ToolTip="{local:Loc Key='将逐字稿、标题、词库和已保存手记交给当前 AI 引擎精校。关键改动需逐句确认。'}"/>
                                                 </StackPanel>
-                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                    <TextBlock x:Name="TranscriptPolishStatus" FontSize="12" Foreground="{StaticResource Muted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                                                    <Border x:Name="TranscriptPolishedBadge" Visibility="Collapsed" Margin="8,0,0,0"
+                                                <DockPanel VerticalAlignment="Center">
+                                                    <Border x:Name="TranscriptPolishedBadge" DockPanel.Dock="Right" Visibility="Collapsed" Margin="8,0,0,0"
                                                             Background="#18007AFF" BorderBrush="#33007AFF" BorderThickness="1" CornerRadius="7" Padding="7,1.5" VerticalAlignment="Center">
                                                         <TextBlock x:Name="TranscriptPolishedBadgeText" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Primary}"/>
                                                     </Border>
-                                                </StackPanel>
+                                                    <TextBlock x:Name="TranscriptPolishStatus" FontSize="12" Foreground="{StaticResource Muted}" VerticalAlignment="Center"
+                                                               ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" TextTrimming="CharacterEllipsis"/>
+                                                </DockPanel>
                                             </DockPanel>
+                                        </Border>
+                                        <Border x:Name="PolishReviewCard" DockPanel.Dock="Top" Visibility="Collapsed" Padding="18,10,14,12"
+                                                Background="#FFF9EE" BorderBrush="#24D28B1E" BorderThickness="0,0,0,1">
+                                            <StackPanel>
+                                                <TextBlock x:Name="PolishReviewTitle" FontSize="12" Foreground="{StaticResource Ink}" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                                <ScrollViewer x:Name="PolishReviewScroll" MaxHeight="112" VerticalScrollBarVisibility="Auto" Margin="0,6,0,8">
+                                                    <StackPanel>
+                                                        <TextBlock x:Name="PolishBefore" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
+                                                        <TextBlock x:Name="PolishAfter" Margin="0,4,0,0" TextWrapping="Wrap" Foreground="{StaticResource Ink}"/>
+                                                    </StackPanel>
+                                                </ScrollViewer>
+                                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                                    <Button x:Name="SkipPolishBtn" Style="{StaticResource Btn}" Content="{local:Loc Key='保留原句'}"
+                                                            FontSize="12" Padding="10,4" PreviewMouseLeftButtonDown="ReviewButton_MouseDown" PreviewKeyDown="ReviewButton_KeyDown" Click="DecidePolish_Click"/>
+                                                    <Button x:Name="AcceptPolishBtn" Style="{StaticResource SoftPrimaryBtn}" Content="{local:Loc Key='采纳此句'}"
+                                                            FontSize="12" Margin="8,0,0,0" Padding="10,4" PreviewMouseLeftButtonDown="ReviewButton_MouseDown" PreviewKeyDown="ReviewButton_KeyDown" Click="DecidePolish_Click"/>
+                                                </StackPanel>
+                                            </StackPanel>
                                         </Border>
                                         <ItemsControl x:Name="LinesList" VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Standard"
                                                       VirtualizingPanel.ScrollUnit="Pixel" ScrollViewer.CanContentScroll="True">
