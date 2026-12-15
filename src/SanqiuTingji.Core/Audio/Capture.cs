@@ -41,12 +41,78 @@ public sealed class Resampler(int inputRate, int outputRate = 16000)
         return output.ToArray();
     }
 
+    /// Smart downmix for multi-channel (>2 ch) laptop microphone arrays (e.g. 4-ch Realtek arrays):
+    /// excludes silent reference channels (avoiding -6 dB loss) and phase-inverted/uncorrelated array
+    /// channels (avoiding acoustic phase cancellation of off-axis room speakers).
+    internal static float[] DownmixMultiChannel(float[] interleaved, int frames, int channels)
+    {
+        var mono = new float[frames];
+        if (frames == 0 || channels <= 0) return mono;
+
+        var energy = new double[channels];
+        for (var f = 0; f < frames; f++)
+        {
+            var baseIdx = f * channels;
+            for (var c = 0; c < channels; c++)
+            {
+                var v = interleaved[baseIdx + c];
+                energy[c] += v * v;
+            }
+        }
+
+        var dominant = 0;
+        for (var c = 1; c < channels; c++)
+            if (energy[c] > energy[dominant]) dominant = c;
+
+        var maxEnergy = energy[dominant];
+        if (maxEnergy <= 1e-14) return mono;
+
+        var minEnergy = maxEnergy * (0.15 * 0.15); // within ~16.5 dB of dominant channel
+        var active = new bool[channels];
+        active[dominant] = true;
+        var activeCount = 1;
+
+        for (var c = 0; c < channels; c++)
+        {
+            if (c == dominant || energy[c] < minEnergy) continue;
+            double dot = 0;
+            for (var f = 0; f < frames; f++)
+            {
+                var baseIdx = f * channels;
+                dot += interleaved[baseIdx + dominant] * interleaved[baseIdx + c];
+            }
+            var corr = dot / Math.Sqrt(maxEnergy * energy[c]);
+            if (corr > 0.25)
+            {
+                active[c] = true;
+                activeCount++;
+            }
+        }
+
+        var inv = 1f / activeCount;
+        for (var f = 0; f < frames; f++)
+        {
+            var baseIdx = f * channels;
+            float sum = 0;
+            for (var c = 0; c < channels; c++)
+                if (active[c]) sum += interleaved[baseIdx + c];
+            mono[f] = sum * inv;
+        }
+        return mono;
+    }
+
     public static float[] ToMonoFloat(byte[] buffer, int bytes, WaveFormat format)
     {
         var channels = format.Channels;
         if (format.Encoding == WaveFormatEncoding.IeeeFloat || format is WaveFormatExtensible { SubFormat: var sf } && sf == NAudio.MediaFoundation.AudioSubtypes.MFAudioFormat_Float)
         {
             var frames = bytes / 4 / channels;
+            if (channels > 2)
+            {
+                var interleaved = new float[frames * channels];
+                Buffer.BlockCopy(buffer, 0, interleaved, 0, frames * channels * 4);
+                return DownmixMultiChannel(interleaved, frames, channels);
+            }
             var mono = new float[frames];
             for (var f = 0; f < frames; f++)
             {
@@ -59,6 +125,12 @@ public sealed class Resampler(int inputRate, int outputRate = 16000)
         if (format.BitsPerSample == 8)
         {
             var frames = bytes / channels;
+            if (channels > 2)
+            {
+                var interleaved = new float[frames * channels];
+                for (var i = 0; i < interleaved.Length; i++) interleaved[i] = (buffer[i] - 128) / 128f;
+                return DownmixMultiChannel(interleaved, frames, channels);
+            }
             var mono = new float[frames];
             for (var f = 0; f < frames; f++)
             {
@@ -71,6 +143,12 @@ public sealed class Resampler(int inputRate, int outputRate = 16000)
         if (format.BitsPerSample == 16)
         {
             var frames = bytes / 2 / channels;
+            if (channels > 2)
+            {
+                var interleaved = new float[frames * channels];
+                for (var i = 0; i < interleaved.Length; i++) interleaved[i] = BitConverter.ToInt16(buffer, i * 2) / 32768f;
+                return DownmixMultiChannel(interleaved, frames, channels);
+            }
             var mono = new float[frames];
             for (var f = 0; f < frames; f++)
             {
@@ -83,6 +161,17 @@ public sealed class Resampler(int inputRate, int outputRate = 16000)
         if (format.BitsPerSample == 24)
         {
             var frames = bytes / 3 / channels;
+            if (channels > 2)
+            {
+                var interleaved = new float[frames * channels];
+                for (var i = 0; i < interleaved.Length; i++)
+                {
+                    var offset = i * 3;
+                    int sample = buffer[offset] | (buffer[offset + 1] << 8) | ((sbyte)buffer[offset + 2] << 16);
+                    interleaved[i] = sample / 8388608f;
+                }
+                return DownmixMultiChannel(interleaved, frames, channels);
+            }
             var mono = new float[frames];
             for (var f = 0; f < frames; f++)
             {
@@ -100,6 +189,12 @@ public sealed class Resampler(int inputRate, int outputRate = 16000)
         if (format.BitsPerSample == 32)
         {
             var frames = bytes / 4 / channels;
+            if (channels > 2)
+            {
+                var interleaved = new float[frames * channels];
+                for (var i = 0; i < interleaved.Length; i++) interleaved[i] = BitConverter.ToInt32(buffer, i * 4) / 2147483648f;
+                return DownmixMultiChannel(interleaved, frames, channels);
+            }
             var mono = new float[frames];
             for (var f = 0; f < frames; f++)
             {

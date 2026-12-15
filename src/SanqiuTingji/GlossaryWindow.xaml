@@ -105,6 +105,18 @@
 
             <ScrollViewer VerticalScrollBarVisibility="Auto">
                 <StackPanel Margin="0,0,6,0">
+                    <!-- Auto-learned & External Proposal Review Strip (hidden when empty) -->
+                    <Border x:Name="SuggestionsBar" Visibility="Collapsed" Background="#F4F9FF" BorderBrush="#3A007AFF"
+                            BorderThickness="1" CornerRadius="14" Padding="14,11" Margin="0,0,0,12">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,8">
+                                <TextBlock x:Name="SuggestionsCountText" DockPanel.Dock="Right" FontSize="11.5"
+                                           Foreground="{StaticResource Primary}" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                <TextBlock Text="待确认词条建议" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource Ink}" VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <StackPanel x:Name="SuggestionsHost"/>
+                        </StackPanel>
+                    </Border>
                     <Border Style="{StaticResource Panel}">
                         <StackPanel>
                             <!-- Row 1: Spelling + Category side-by-side at the VERY TOP -->

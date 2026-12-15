@@ -8,8 +8,9 @@ internal sealed class RecordingInput(int capacity = 2000)
     private readonly Queue<Packet> pending = new();
     private readonly object gate = new();
     private bool paused, closed, continuous;
-    private long samples, epoch, resumeAt;
+    private long samples, pendingSamples, epoch, resumeAt;
     public long Samples => Interlocked.Read(ref samples);
+    public long PendingSamples { get { lock (gate) return pendingSamples; } }
     public bool IsCompleted { get { lock (gate) return closed && pending.Count == 0; } }
 
     public void Feed(float[] chunk, bool canWait)
@@ -24,6 +25,7 @@ internal sealed class RecordingInput(int capacity = 2000)
             // the same playback sample, not at increasingly different offsets after many breaks.
             var align = Math.Max(0, resumeAt - samples);
             pending.Enqueue(new Packet(chunk, align));
+            pendingSamples += align + chunk.Length;
             Interlocked.Add(ref samples, align + chunk.Length);
             continuous = true;
             Monitor.PulseAll(gate);
@@ -63,6 +65,7 @@ internal sealed class RecordingInput(int capacity = 2000)
                 token.ThrowIfCancellationRequested();
                 if (pending.Count == 0) yield break;
                 item = pending.Dequeue();
+                pendingSamples = Math.Max(0, pendingSamples - item.Alignment - (item.Audio?.Length ?? 0));
                 Monitor.PulseAll(gate);
             }
             for (long gap = item.Alignment; gap > 0; gap -= 16000)

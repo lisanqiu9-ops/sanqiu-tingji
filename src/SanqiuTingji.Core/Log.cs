@@ -1,13 +1,41 @@
 namespace SanqiuTingji;
 
 /// Where the app keeps its files: %APPDATA%\SanqiuTingji (settings, key, meetings) and
-/// %LOCALAPPDATA%\SanqiuTingji (models, debug log), so meetings roam and models don't.
+/// %LOCALAPPDATA%\SanqiuTingji (models, debug log) by default, or a single user-chosen folder
+/// configured via `%LOCALAPPDATA%\SanqiuTingji\data-root.json`.
 public static class Paths
 {
-    public static string Roaming { get; set; } = Path.Combine(
+    public static readonly string DefaultRoaming = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SanqiuTingji");
-    public static string Local { get; set; } = Path.Combine(
+    public static readonly string DefaultLocal = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SanqiuTingji");
+
+    public static string Roaming { get; set; } = DefaultRoaming;
+    public static string Local { get; set; } = DefaultLocal;
+
+    public static string DataRootPointerFile => Path.Combine(DefaultLocal, "data-root.json");
+
+    public static bool IsCustomDataRoot =>
+        !PathsEqual(Roaming, DefaultRoaming) || !PathsEqual(Local, DefaultLocal);
+
+    public static void ApplyDataRoot(string? customRoot)
+    {
+        if (string.IsNullOrWhiteSpace(customRoot))
+        {
+            Roaming = DefaultRoaming;
+            Local = DefaultLocal;
+            return;
+        }
+        var full = Path.GetFullPath(customRoot.Trim());
+        Roaming = full;
+        Local = full;
+    }
+
+    internal static bool PathsEqual(string a, string b) =>
+        string.Equals(
+            Path.GetFullPath(a).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            Path.GetFullPath(b).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            StringComparison.OrdinalIgnoreCase);
 
     public static string Sessions => Path.Combine(Roaming, "Sessions");
     public static string Models => Path.Combine(Local, "models");

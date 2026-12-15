@@ -29,6 +29,8 @@ public partial class App : Application
             Shutdown();
             return;
         }
+        // Apply any user-migrated data/model root before --snapshot or --data overrides.
+        DataRoot.ApplyConfiguredPaths();
         if (e.Args.Contains("--snapshot"))
         {
             // Snapshots work on a copy of the meetings: they must never touch the user's records,
@@ -580,6 +582,36 @@ public partial class App : Application
         Updates.ApplyOnExit();
         tray?.Dispose();
         single?.ReleaseMutex();
+        single?.Dispose();
+        single = null;
+        Shutdown();
+    }
+
+    /// Cleanly shuts down this instance, releases the single-instance mutex, and launches a fresh
+    /// copy so a newly migrated data/model root takes effect across all stores and engines.
+    public void RestartApplication()
+    {
+        if (!CanShutDown()) return;
+        tray?.Dispose();
+        single?.ReleaseMutex();
+        single?.Dispose();
+        single = null;
+        try
+        {
+            var exe = Environment.ProcessPath;
+            if (!string.IsNullOrWhiteSpace(exe) && File.Exists(exe))
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = exe,
+                    UseShellExecute = false,
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"app: restart failed {ex.GetType().Name}: {ex.Message}");
+        }
         Shutdown();
     }
 }

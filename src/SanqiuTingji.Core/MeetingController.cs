@@ -23,6 +23,10 @@ public sealed class MeetingController
     public event Action<string, int, int>? Redone;
     /// Status for a specific meeting; the previous meeting may finish saving during the next one.
     public event Action<string, RecordingStatus>? RecordingStatusChanged;
+    /// Raised when background post-meeting audio compression or speaker re-check starts or finishes.
+    public event Action? PostWorkChanged;
+    private int activePostWork;
+    public bool IsPostProcessing => Volatile.Read(ref activePostWork) > 0;
     public bool KeepsRecording { get; private set; }
     public RecordingStatus LastRecordingStatus => lastRecordingStatus;
     private volatile RecordingStatus lastRecordingStatus;
@@ -218,6 +222,8 @@ public sealed class MeetingController
             {
                 // Snapshot consent and channel membership; neither belongs to the next meeting.
                 var mic = new HashSet<string>(micLines);
+                Interlocked.Increment(ref activePostWork);
+                PostWorkChanged?.Invoke();
                 RecordingCompletion = Task.Run(() => PostProcessRecording(id, pending, status, audio, mic));
             }
         }
@@ -327,7 +333,12 @@ public sealed class MeetingController
             if (!pending.Cancelled && Redo != null && settings.RedoSpeakers && settings.SpeakerVoices)
                 RedoSpeakers(id, paths, mic);
         }
-        finally { pending.Release(clean); }
+        finally
+        {
+            pending.Release(clean);
+            Interlocked.Decrement(ref activePostWork);
+            PostWorkChanged?.Invoke();
+        }
     }
 
     /// Who said what, checked again over the whole meeting, each channel against its own

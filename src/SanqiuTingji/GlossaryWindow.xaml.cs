@@ -26,17 +26,23 @@ public partial class GlossaryWindow : Window
         UiText.Set(this, "Title", () => $"{Brand.Name} · 词库");
         Icon = Icons.Mark(64, false);
         model.Glossary.Changed += OnGlossaryChanged;
+        model.Learning.Changed += OnLearningChanged;
         L.Changed += Refresh;
+        Activated += (_, _) => RenderSuggestions();
         Closed += (_, _) =>
         {
             model.Glossary.Changed -= OnGlossaryChanged;
+            model.Learning.Changed -= OnLearningChanged;
             L.Changed -= Refresh;
         };
         var first = model.Glossary.Terms.FirstOrDefault();
         if (addText != null) Show(new GlossaryTerm { Text = addText });
         else if (first != null) Show(first);
         else Show(new GlossaryTerm());
+        RenderSuggestions();
     }
+
+    private void OnLearningChanged() => Dispatcher.BeginInvoke(RenderSuggestions);
 
     private void OnGlossaryChanged() => Dispatcher.BeginInvoke(() =>
     {
@@ -46,7 +52,101 @@ public partial class GlossaryWindow : Window
         RenderCategories();
         RenderList();
         RenderTry();
+        RenderSuggestions();
     });
+
+    private void RenderSuggestions()
+    {
+        if (SuggestionsBar == null || SuggestionsHost == null) return;
+        var items = model.Learning.PendingSuggestions(model.Glossary);
+        SuggestionsHost.Children.Clear();
+        if (items.Count == 0)
+        {
+            SuggestionsBar.Visibility = Visibility.Collapsed;
+            return;
+        }
+        SuggestionsBar.Visibility = Visibility.Visible;
+        SuggestionsCountText.Text = $"{items.Count} 条待确认";
+        foreach (var item in items.Take(6))
+        {
+            var row = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(0xF2, 0xFF, 0xFF, 0xFF)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0x1E, 0x16, 0x28, 0x4C)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(10, 7, 10, 7),
+                Margin = new Thickness(0, 0, 0, 6),
+            };
+            var dock = new DockPanel();
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            DockPanel.SetDock(actions, Dock.Right);
+
+            var captured = item;
+            var acceptBtn = new Button
+            {
+                Content = "加入词库",
+                Style = (Style)FindResource("PrimaryBtn"),
+                FontSize = 11.5,
+                Padding = new Thickness(10, 4, 10, 4),
+                Margin = new Thickness(8, 0, 0, 0),
+            };
+            acceptBtn.Click += (_, _) =>
+            {
+                if (model.Learning.Accept(captured.Id, model.Glossary))
+                    SavedText.Text = $"✓ 已加入词条「{captured.After}」";
+            };
+            var dismissBtn = new Button
+            {
+                Content = "忽略",
+                Style = (Style)FindResource("GhostBtn"),
+                FontSize = 11.5,
+                Padding = new Thickness(8, 4, 8, 4),
+                Margin = new Thickness(4, 0, 0, 0),
+            };
+            dismissBtn.Click += (_, _) => model.Learning.Dismiss(captured.Id);
+            actions.Children.Add(acceptBtn);
+            actions.Children.Add(dismissBtn);
+            dock.Children.Add(actions);
+
+            var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            var title = string.IsNullOrEmpty(item.Before) ? item.After : $"{item.Before}  →  {item.After}";
+            info.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Theme.Ink,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
+            var meta = item.Source == "mcp"
+                ? (string.IsNullOrWhiteSpace(item.Note) ? "外部提案" : $"外部提案 · {item.Note}")
+                : item.Source == "manual"
+                    ? $"手工纠偏 · 累计 {item.EvidenceCount} 次"
+                    : $"AI 精校沉淀 · 累计 {item.EvidenceCount} 次";
+            info.Children.Add(new TextBlock
+            {
+                Text = meta,
+                FontSize = 11,
+                Foreground = Theme.Grey,
+                Margin = new Thickness(0, 2, 0, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
+            dock.Children.Add(info);
+            row.Child = dock;
+            SuggestionsHost.Children.Add(row);
+        }
+        if (items.Count > 6)
+        {
+            SuggestionsHost.Children.Add(new TextBlock
+            {
+                Text = $"还有 {items.Count - 6} 条建议，处理上方条目后依次显示。",
+                FontSize = 11,
+                Foreground = Theme.Grey,
+                Margin = new Thickness(2, 2, 0, 0),
+            });
+        }
+    }
 
     private void Refresh()
     {

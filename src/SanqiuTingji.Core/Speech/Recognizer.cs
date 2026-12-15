@@ -160,17 +160,55 @@ public sealed class Recognizer : IDisposable
     private readonly ModelStore models;
     private readonly int numThreads;
     private readonly object gate = new();
-    private OfflineRecognizer recognizer;
+    private OfflineRecognizer? recognizer;
     private string language;
+    private bool disposed;
 
     public string Language => language;
+    public bool IsLoaded { get { lock (gate) return recognizer != null; } }
 
-    public Recognizer(ModelStore models, int? threads = null, string? language = null)
+    public Recognizer(ModelStore models, int? threads = null, string? language = null, bool eagerLoad = true)
     {
         this.models = models;
         numThreads = threads is > 0 ? threads.Value : DefaultThreads;
         this.language = NormalizeLanguage(language);
-        recognizer = Build(this.models, numThreads, this.language);
+        if (eagerLoad) recognizer = Build(this.models, numThreads, this.language);
+    }
+
+    private OfflineRecognizer EnsureLoadedLocked()
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (recognizer != null) return recognizer;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        recognizer = Build(models, numThreads, language);
+        Log.Debug($"recognizer: loaded ({language}) in {watch.ElapsedMilliseconds} ms");
+        return recognizer;
+    }
+
+    /// Ensures the native ONNX recognizer is resident before live listening or file import starts.
+    public void WarmUp()
+    {
+        lock (gate) _ = EnsureLoadedLocked();
+    }
+
+    /// Releases the native ONNX recognizer when idle without permanently disposing this wrapper.
+    /// Returns true if a resident engine was unloaded; false if already unloaded or currently decoding.
+    public bool TryUnload()
+    {
+        if (!Monitor.TryEnter(gate, 0)) return false;
+        try
+        {
+            if (disposed || recognizer == null) return false;
+            var old = recognizer;
+            recognizer = null;
+            old.Dispose();
+            Log.Debug("recognizer: unloaded while idle");
+            return true;
+        }
+        finally
+        {
+            Monitor.Exit(gate);
+        }
     }
 
     public static string NormalizeLanguage(string? code) => code?.Trim().ToLowerInvariant() switch
@@ -199,18 +237,22 @@ public sealed class Recognizer : IDisposable
         return new OfflineRecognizer(config);
     }
 
-    /// Updates the SenseVoice language hint at runtime (rebuilds the lightweight config under lock).
+    /// Updates the SenseVoice language hint at runtime. If the native engine is currently unloaded,
+    /// the new language takes effect on the next decode without forcing an immediate load into RAM.
     public void SetLanguage(string? nextLanguage)
     {
         var normalized = NormalizeLanguage(nextLanguage);
         lock (gate)
         {
-            if (normalized == language) return;
-            var next = Build(models, numThreads, normalized);
-            var old = recognizer;
-            recognizer = next;
+            if (disposed || normalized == language) return;
+            if (recognizer != null)
+            {
+                var next = Build(models, numThreads, normalized);
+                var old = recognizer;
+                recognizer = next;
+                old.Dispose();
+            }
             language = normalized;
-            old.Dispose();
             Log.Debug($"recognizer: language hint set to {language}");
         }
     }
@@ -226,9 +268,10 @@ public sealed class Recognizer : IDisposable
         if (!HasSpeechEnergy(samples)) return new Recognized("", "");
         lock (gate)
         {
-            using var stream = recognizer.CreateStream();
+            var engine = EnsureLoadedLocked();
+            using var stream = engine.CreateStream();
             stream.AcceptWaveform(SampleRate, samples);
-            recognizer.Decode(stream);
+            engine.Decode(stream);
             return BuildResult(stream.Result);
         }
     }
@@ -256,16 +299,17 @@ public sealed class Recognizer : IDisposable
             var count = Math.Min(batchCap, validIndices.Count - offset);
             lock (gate)
             {
+                var engine = EnsureLoadedLocked();
                 var streams = new List<OfflineStream>(count);
                 try
                 {
                     for (var k = 0; k < count; k++)
                     {
-                        var stream = recognizer.CreateStream();
+                        var stream = engine.CreateStream();
                         stream.AcceptWaveform(SampleRate, clips[validIndices[offset + k]]);
                         streams.Add(stream);
                     }
-                    recognizer.Decode(streams);
+                    engine.Decode(streams);
                     for (var k = 0; k < count; k++)
                         results[validIndices[offset + k]] = BuildResult(streams[k].Result);
                 }
@@ -288,7 +332,7 @@ public sealed class Recognizer : IDisposable
 
     private Recognized BuildResult(OfflineRecognizerResult r)
     {
-        var original = r.Text.Trim();
+        var original = ChineseItn.Normalize(r.Text.Trim());
         var text = original;
         IReadOnlyList<TermFix>? fixes = null;
         if (Fix != null && text.Length > 0)
@@ -306,5 +350,13 @@ public sealed class Recognizer : IDisposable
         r.GetType().GetProperty("Lang")?.GetValue(r) as string ?? r.GetType().GetField("Lang")?.GetValue(r) as string;
 
     // A decode still running on a listening thread finishes first: freeing the model under it crashes.
-    public void Dispose() { lock (gate) recognizer.Dispose(); }
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            disposed = true;
+            recognizer?.Dispose();
+            recognizer = null;
+        }
+    }
 }

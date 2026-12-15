@@ -34,6 +34,8 @@ public sealed class AppSettings
     public bool ListenMic { get; set; } = true;
     /// The microphone listened to (an endpoint id); null: my real one, never the virtual cable.
     public string? ListenMicId { get; set; }
+    /// Smoothly levels far-field / quiet microphone speech without neural denoising (RNNoise). On by default.
+    public bool MicAutoGain { get; set; } = true;
     /// New profiles start protected; respect a previous explicit choice on upgrade.
     public bool HideFromCaptures { get; set; } = true;
     /// Translate the subtitles. Off by default: many meetings only need the words and the notes,

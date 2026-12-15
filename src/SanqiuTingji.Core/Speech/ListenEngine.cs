@@ -59,10 +59,65 @@ public sealed class ListenEngine : IDisposable
 
     private const float MaxSpeech = 12f;
     private static readonly TimeSpan PartialEvery = TimeSpan.FromMilliseconds(600);
+    private static readonly TimeSpan MaxAdaptivePartialInterval = TimeSpan.FromSeconds(4);
+    private const int PartialBacklogLimitSamples = Recognizer.SampleRate; // skip preview if >1 s audio is queued
+    private const int LeadingSilencePadMs = 120;
+    private const int LeadingProbeMs = 80;
+    private const float LeadingAbruptPeakThreshold = 0.005f;
     private const int HistorySeconds = 30;
     /// The live line decodes only the last few seconds: a long stretch (a reverberant room has no
     /// pauses) would cost more on every refresh, and the finished line is decoded whole anyway.
     private const int PartialSeconds = 6;
+
+    /// Computes the next partial-preview interval with CPU backpressure: ensures preview decode
+    /// time stays at or below ~25% of wall time (4x last decode cost, capped at 4 s).
+    internal static TimeSpan NextPartialInterval(
+        TimeSpan baseInterval,
+        TimeSpan lastDecodeCost,
+        bool bothTalking,
+        bool isMicEcho)
+    {
+        var every = bothTalking ? TimeSpan.FromTicks(baseInterval.Ticks * 2) : baseInterval;
+        if (isMicEcho) every = TimeSpan.FromTicks(baseInterval.Ticks * 5);
+        var adaptiveTicks = Math.Min(lastDecodeCost.Ticks * 4, MaxAdaptivePartialInterval.Ticks);
+        var adaptive = TimeSpan.FromTicks(Math.Max(0, adaptiveTicks));
+        return adaptive > every ? adaptive : every;
+    }
+
+    /// Prepends short leading silence when a VAD cut starts abruptly with speech energy right at
+    /// sample 0, preventing offline CTC/SenseVoice decoders from swallowing the opening syllable.
+    internal static (float[] Audio, float PadSeconds) PadLeadingSilenceIfNeeded(
+        float[] samples,
+        int sampleRate = Recognizer.SampleRate)
+    {
+        if (samples.Length == 0 || sampleRate <= 0) return (samples, 0f);
+        var probe = Math.Min(samples.Length, sampleRate * LeadingProbeMs / 1000);
+        var abrupt = false;
+        for (var i = 0; i < probe; i++)
+        {
+            if (MathF.Abs(samples[i]) > LeadingAbruptPeakThreshold)
+            {
+                abrupt = true;
+                break;
+            }
+        }
+        if (!abrupt) return (samples, 0f);
+        var padSamples = sampleRate * LeadingSilencePadMs / 1000;
+        var padded = new float[padSamples + samples.Length];
+        Array.Copy(samples, 0, padded, padSamples, samples.Length);
+        return (padded, padSamples / (float)sampleRate);
+    }
+
+    /// Compensates token timestamps after prepending leading silence so sentence boundaries remain
+    /// aligned with the original unpadded clip offsets.
+    internal static Recognized ShiftTimestamps(Recognized r, float offsetSeconds)
+    {
+        if (offsetSeconds <= 0f || r.Times == null || r.Times.Length == 0) return r;
+        var shifted = new float[r.Times.Length];
+        for (var i = 0; i < r.Times.Length; i++)
+            shifted[i] = MathF.Max(0f, r.Times[i] - offsetSeconds);
+        return r with { Times = shifted };
+    }
 
     private readonly Recognizer recognizer;
     private readonly ModelStore models;
@@ -255,10 +310,12 @@ public sealed class ListenEngine : IDisposable
     {
         var config = new VadModelConfig();
         config.SileroVad.Model = models.Vad;
-        config.SileroVad.Threshold = 0.5f;
+        // Microphone channel (1) often captures softer far-field room speakers: use a slightly more
+        // sensitive VAD threshold than digital PC loopback (0) so quiet utterances are not missed.
+        config.SileroVad.Threshold = c.Index == 1 ? 0.38f : 0.45f;
         // A reply often follows after only ~0.2–0.3 s: 0.3 s of quiet ends a line, so it starts its own.
         config.SileroVad.MinSilenceDuration = 0.3f;
-        config.SileroVad.MinSpeechDuration = 0.25f;
+        config.SileroVad.MinSpeechDuration = c.Index == 1 ? 0.20f : 0.25f;
         config.SileroVad.MaxSpeechDuration = MaxSpeech;
         config.SileroVad.WindowSize = 512;
         config.SampleRate = Recognizer.SampleRate;
@@ -282,6 +339,7 @@ public sealed class ListenEngine : IDisposable
         // hands over up to `consumed` is left out.
         long consumed = 0, runStart = -1;
         var lastPartial = Stopwatch.StartNew();
+        var lastPartialCost = TimeSpan.Zero;
         var partialShown = false;
         string lastPartialText = "";
         // The live line of a long stretch of talk: only its last PartialSeconds are decoded again each
@@ -362,6 +420,7 @@ public sealed class ListenEngine : IDisposable
                     speechStart = vad.IsSpeechDetected() ? start + samples.Length : -1;
                     runStart = speechStart;
                     lastPartialText = "";
+                    lastPartialCost = TimeSpan.Zero;
                     keptTo = -1;
                     kept = "";
                     lastHeard = null;
@@ -378,6 +437,7 @@ public sealed class ListenEngine : IDisposable
                         consumed = runStart = fed;
                         speechStart = fed;
                         lastPartialText = "";
+                        lastPartialCost = TimeSpan.Zero;
                         keptTo = -1;
                         kept = "";
                         lastHeard = null;
@@ -389,12 +449,11 @@ public sealed class ListenEngine : IDisposable
                 {
                     // Silero needs ~0.3 s of speech to say so: start the live line a little earlier.
                     if (speechStart < 0) speechStart = Math.Max(consumed, fed - (long)(0.6 * rate));
-                    // Both ends talking at once share the recognizer: refresh half as often.
-                    var every = channels.Count > 1 && channels.Any(o => o != c && o.Partial.Length > 0) ? PartialEvery * 2 : PartialEvery;
-                    // The microphone hearing only the PC's words from the speakers: its live line is
-                    // never shown, so it looks again seldom and leaves the recognizer to the PC's.
-                    if (c.Index == 1 && c.Partial.Length > 0 && EchoCheck.IsEcho(c.Partial, pcSaid)) every = PartialEvery * 5;
-                    if (speechStart != rejectedStretch && lastPartial.Elapsed >= every && fed - speechStart >= rate / 2)
+                    var bothTalking = channels.Count > 1 && channels.Any(o => o != c && o.Partial.Length > 0);
+                    var isMicEcho = c.Index == 1 && c.Partial.Length > 0 && EchoCheck.IsEcho(c.Partial, pcSaid);
+                    var every = NextPartialInterval(PartialEvery, lastPartialCost, bothTalking, isMicEcho);
+                    var backlogged = c.Queue.PendingSamples >= PartialBacklogLimitSamples;
+                    if (!backlogged && speechStart != rejectedStretch && lastPartial.Elapsed >= every && fed - speechStart >= rate / 2)
                     {
                         lastPartial.Restart();
                         var from = Math.Max(speechStart, keptTo);
@@ -414,7 +473,9 @@ public sealed class ListenEngine : IDisposable
                             from = fed - PartialSeconds * rate;
                         }
                         var slice = Slice(history, from, fed);
+                        var decodeWatch = Stopwatch.StartNew();
                         var r = recognizer.Recognize(slice);
+                        lastPartialCost = decodeWatch.Elapsed;
                         // Do not freeze a prefix or slide past a rejected utterance and show its tail.
                         // The final decode independently checks the whole stretch of audio.
                         if (MeetingOriginalsOnly && (r.Text.Length > 0 || r.OriginalText is { Length: > 0 }) && !MeetingTranscript.Allows(r))
@@ -514,13 +575,20 @@ public sealed class ListenEngine : IDisposable
         return EchoCheck.IsEcho(heard, said);
     }
 
+    private Recognized RecognizeWithLeadingPad(float[] samples)
+    {
+        var (audio, padSeconds) = PadLeadingSilenceIfNeeded(samples, Recognizer.SampleRate);
+        var recognized = recognizer.Recognize(audio);
+        return padSeconds > 0f ? ShiftTimestamps(recognized, padSeconds) : recognized;
+    }
+
     /// Recognizes a stretch of speech, cut where the speaker changes, and hands on each part with
     /// words in it. True when anything was said.
     private bool Finish(Channel c, float[] samples, long start, bool cut)
     {
         var rate = Recognizer.SampleRate;
         var watch = Stopwatch.StartNew();
-        var whole = recognizer.Recognize(samples);
+        var whole = RecognizeWithLeadingPad(samples);
         if (MeetingOriginalsOnly && !MeetingTranscript.Allows(whole))
         {
             RejectedOriginal?.Invoke(c.Index);
@@ -564,7 +632,7 @@ public sealed class ListenEngine : IDisposable
                 ? whole
                 : splitRecognized != null
                     ? splitRecognized[k]
-                    : recognizer.Recognize(piece);
+                    : RecognizeWithLeadingPad(piece);
             var text = DisplayText(r.Text);
             var last = k + 2 == edges.Count;
             Log.Debug($"listen: final [{c.Index}] {piece.Length / (double)rate:F1} s audio, {text.Length} chars, {r.Lang}" +

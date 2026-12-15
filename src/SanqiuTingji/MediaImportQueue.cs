@@ -78,6 +78,8 @@ public sealed class MediaImportQueue
     public MediaImportSnapshot Snapshot { get; private set; } =
         new(false, "", "", "", "", 0, false, 0, 0, false, null, false, null, [], []);
 
+    public bool IsBusy { get { lock (gate) return processing || activeJob != null || pending.Count > 0; } }
+
     public event Action<MediaImportSnapshot>? Changed;
     /// sessionId, title, lineCount, autoOpen (true for first completion in a batch; false for subsequent items so reading isn't interrupted).
     public event Action<string, string, int, bool>? Imported;
@@ -252,40 +254,48 @@ public sealed class MediaImportQueue
 
     private async Task PumpAsync()
     {
-        while (true)
+        model.MarkSpeechActivityActive();
+        try
         {
-            ImportJob job;
-            CancellationTokenSource cts;
-            lock (gate)
+            while (true)
             {
-                if (pending.Count == 0)
-                {
-                    processing = false;
-                    activeJob = null;
-                    batchCompletedCount = 0;
-                    PublishLocked(false, null, "", "", 0, false, 0);
-                    return;
-                }
-                job = pending[0];
-                pending.RemoveAt(0);
-                activeJob = job;
-                cts = new CancellationTokenSource();
-                currentCts = cts;
-            }
-
-            try
-            {
-                await RunJobAsync(job, cts.Token).ConfigureAwait(false);
-            }
-            finally
-            {
+                ImportJob job;
+                CancellationTokenSource cts;
                 lock (gate)
                 {
-                    if (ReferenceEquals(currentCts, cts)) currentCts = null;
-                    if (ReferenceEquals(activeJob, job)) activeJob = null;
+                    if (pending.Count == 0)
+                    {
+                        processing = false;
+                        activeJob = null;
+                        batchCompletedCount = 0;
+                        PublishLocked(false, null, "", "", 0, false, 0);
+                        return;
+                    }
+                    job = pending[0];
+                    pending.RemoveAt(0);
+                    activeJob = job;
+                    cts = new CancellationTokenSource();
+                    currentCts = cts;
                 }
-                cts.Dispose();
+
+                try
+                {
+                    await RunJobAsync(job, cts.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    lock (gate)
+                    {
+                        if (ReferenceEquals(currentCts, cts)) currentCts = null;
+                        if (ReferenceEquals(activeJob, job)) activeJob = null;
+                    }
+                    cts.Dispose();
+                }
             }
+        }
+        finally
+        {
+            model.ScheduleIdleMemoryReclaim();
         }
     }
 

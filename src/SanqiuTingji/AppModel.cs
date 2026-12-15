@@ -29,6 +29,7 @@ public sealed class AppModel
     private readonly object voiceprintsGate = new();
     private Voiceprints? sharedVoiceprints;
     private bool voiceprintsFailed;
+    private readonly IdleMemoryReclaimer idleReclaimer;
 
     /// Returns a lazily loaded shared CAM++ voiceprints engine (reused across live listening and offline imports).
     public Voiceprints? GetVoiceprints()
@@ -36,7 +37,7 @@ public sealed class AppModel
         lock (voiceprintsGate)
         {
             if (sharedVoiceprints != null || voiceprintsFailed || !Models.Ready) return sharedVoiceprints;
-            try { sharedVoiceprints = new Voiceprints(Models); }
+            try { sharedVoiceprints = new Voiceprints(Models, eagerLoad: false); }
             catch (Exception e)
             {
                 voiceprintsFailed = true;
@@ -44,6 +45,44 @@ public sealed class AppModel
             }
             return sharedVoiceprints;
         }
+    }
+
+    internal void MarkSpeechActivityActive() => idleReclaimer.MarkActive();
+    internal void ScheduleIdleMemoryReclaim() => idleReclaimer.ScheduleIfIdle();
+
+    /// True while listening, importing media, post-processing audio/speakers, or running AI notes/polish.
+    public bool HasActiveTasks =>
+        IsListening
+        || Meeting?.IsPostProcessing == true
+        || Imports.IsBusy
+        || notesRuns.Count > 0
+        || polishRuns.Count > 0
+        || Notes.GeneratingId != null;
+
+    /// Immediately releases native ONNX model handles when idle (used before migrating data directories).
+    public void ReleaseNativeModelsNow()
+    {
+        idleReclaimer.MarkActive();
+        var released = ReleaseIdleModels();
+        if (released)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            IdleMemoryReclaimer.ReclaimProcessHeap();
+        }
+    }
+
+    private bool IsSpeechEngineBusy() =>
+        IsListening || Meeting?.IsPostProcessing == true || Imports.IsBusy;
+
+    private bool ReleaseIdleModels()
+    {
+        var released = false;
+        if (Recognizer?.TryUnload() == true) released = true;
+        Voiceprints? vp;
+        lock (voiceprintsGate) vp = sharedVoiceprints;
+        if (vp?.TryUnload() == true) released = true;
+        return released;
     }
 
     /// Applies the user's preferred SenseVoice language hint in the background without blocking UI.
@@ -61,6 +100,8 @@ public sealed class AppModel
     public List<NoteTemplate> MyTemplates { get; } = NoteTemplates.LoadMine();
     /// The user's glossary: recognition is corrected against it, translations and notes follow it.
     public Glossary Glossary { get; } = new();
+    /// Auto-learns recurring corrections from manual fixes & AI polish and ingests MCP proposals.
+    public GlossaryLearning Learning { get; } = new();
     /// Background media import queue (non-blocking, multi-file, with async audio compression).
     public MediaImportQueue Imports { get; }
     /// Static read-only notice feed (supports Cloudflare primary domain + GitHub fallback).
@@ -231,6 +272,7 @@ public sealed class AppModel
         var result = accept ? TranscriptPolish.ApplySuggestion(Store, id, next) : null;
         review.Pending.Dequeue();
         if (review.Pending.Count == 0 && review.Retry == null) reviews.Remove(id);
+        if (accept && result?.Success == true) Learning.RecordDiff(next.Before, next.After, "polish");
         PolishChanged?.Invoke();
         return result;
     }
@@ -303,6 +345,14 @@ public sealed class AppModel
                 : TranscriptPolish.RetryGuardedAsync(Store, sessionId, retry, runner, Progress, token), token);
             if (Store.Get(sessionId) != null)
             {
+                if (result.EditedCount > 0 && Store.Snapshot(sessionId) is { } polishedSnap)
+                {
+                    foreach (var line in polishedSnap.Lines)
+                    {
+                        if (line.Polish?.Before is { Length: > 0 } before && line.Polish.After is { Length: > 0 } after && before != after)
+                            Learning.RecordDiff(before, after, "polish");
+                    }
+                }
                 var review = retry == null ? new PolishReview(target) : previous!;
                 foreach (var suggestion in result.Suggestions) review.Pending.Enqueue(suggestion);
                 review.Retry = result.Retry;
@@ -425,6 +475,7 @@ public sealed class AppModel
     public AppModel(bool preview = false)
     {
         L.SetLanguage(Settings.UiLanguage);
+        idleReclaimer = new IdleMemoryReclaimer(IsSpeechEngineBusy, ReleaseIdleModels);
         Imports = new MediaImportQueue(this, ui);
         Notices = new NoticeService(Settings, () => App.Updates.Version);
         Store.SaveFailed += id => Ui(() =>
@@ -490,11 +541,15 @@ public sealed class AppModel
         else ui.BeginInvoke(a);
     }
 
-    /// Loads the recognizer (~1 s for the 230 MB model) and builds the engines that need it.
+    /// Builds the speech and meeting engines lazily so opening the app to read notes does not pin
+    /// ~340 MB of native ONNX weights until listening or importing actually starts.
     private void Load()
     {
         var watch = System.Diagnostics.Stopwatch.StartNew();
-        var rec = new Recognizer(Models, language: Settings.SpeechLanguage) { Fix = text => Settings.GlossaryOn ? Glossary.FixWithDetails(text) : (text, []) };
+        var rec = new Recognizer(Models, language: Settings.SpeechLanguage, eagerLoad: false)
+        {
+            Fix = text => Settings.GlossaryOn ? Glossary.FixWithDetails(text) : (text, []),
+        };
         var listen = new ListenEngine(rec, Models);
         // Voiceprints load on first use and are shared with offline media imports.
         Voiceprints? Prints() => GetVoiceprints();
@@ -510,7 +565,17 @@ public sealed class AppModel
             tagger, new SpeakerNamer(Ai, Store, () => Settings.CanGuessSpeakerNames));
         meeting.SubtitleChanged += s => Ui(() => Subtitle?.Invoke(s));
         meeting.LineChanged += id => Ui(() => LineChanged?.Invoke(id));
-        meeting.StateChanged += () => Ui(() => StateChanged?.Invoke());
+        meeting.StateChanged += () =>
+        {
+            if (meeting.IsListening) idleReclaimer.MarkActive();
+            else idleReclaimer.ScheduleIfIdle();
+            Ui(() => StateChanged?.Invoke());
+        };
+        meeting.PostWorkChanged += () =>
+        {
+            if (meeting.IsPostProcessing) idleReclaimer.MarkActive();
+            else idleReclaimer.ScheduleIfIdle();
+        };
         meeting.RecordingStatusChanged += OnRecordingStatus;
         meeting.Error += m => Ui(() => Toast?.Invoke(m));
         meeting.EndPending += p => Ui(() => EndPending?.Invoke(p));
@@ -520,7 +585,7 @@ public sealed class AppModel
             L.F("已用整场录音重新校对了发言人：{0} 句有调整{1}，纪要会随之更新。", relabelled + split, (split > 0 ? $"（其中 {split} 句拆成了两个人）" : ""))));
         Recognizer = rec;
         Meeting = meeting;
-        Log.Debug($"app: recognizer loaded in {watch.ElapsedMilliseconds} ms");
+        Log.Debug($"app: speech engines wired (lazy) in {watch.ElapsedMilliseconds} ms");
     }
 
     /// Makes sure the engines exist: false when the models still need downloading.
@@ -550,6 +615,19 @@ public sealed class AppModel
     {
         if (IsListening) return true;
         if (!await EnsureEngines()) return false;
+        idleReclaimer.MarkActive();
+        // Warm up the ONNX recognizer off the UI thread so the first spoken sentence decodes immediately.
+        if (Recognizer is { IsLoaded: false } rec)
+        {
+            try { await Task.Run(rec.WarmUp); }
+            catch (Exception e)
+            {
+                Log.Debug($"app: recognizer warm-up failed {e.Message}");
+                Toast?.Invoke(L.T("识别模型加载失败：") + e.Message);
+                idleReclaimer.ScheduleIfIdle();
+                return false;
+            }
+        }
         IAudioSource source;
         if (FeedFile != null)
             source = FeedMicFile != null ? new BothEnds(new FileSource(FeedFile), new FileSource(FeedMicFile)) : new FileSource(FeedFile);
@@ -557,7 +635,8 @@ public sealed class AppModel
         {
             // Both ends of the meeting, each recognized on its own: the far side on PC speakers
             // and the local microphone can talk at once.
-            var mic = Settings.ListenMic && DefaultDevices.Mics().Count > 0 ? new MicSource(ListenMicId) : null;
+            IAudioSource? mic = Settings.ListenMic && DefaultDevices.Mics().Count > 0 ? new MicSource(ListenMicId) : null;
+            if (mic != null && Settings.MicAutoGain) mic = new NormalizedAudioSource(mic);
             source = new BothEnds(new SteadySource(new LoopbackSource()), mic);
         }
         Meeting!.Start(source);
@@ -573,6 +652,7 @@ public sealed class AppModel
     {
         var finishedId = LiveSessionId;
         Meeting?.Stop();
+        idleReclaimer.ScheduleIfIdle();
         StateChanged?.Invoke();
         if (finishedId != null && Settings.AutoCliNotesOnEnd && ActiveCliReady)
         {
@@ -667,6 +747,7 @@ public sealed class AppModel
             Store.SyncActiveNotesVersion(sessionId);
             Ui(() => NotesChanged?.Invoke());
         }
+        if (count > 0) Learning.RecordExplicit(heard, right, "manual");
         return count;
     }
 
@@ -798,11 +879,14 @@ public sealed class AppModel
 
     public void Shutdown()
     {
+        idleReclaimer.Dispose();
         noticeTimer?.Dispose();
         Imports.CancelAll();
         foreach (var id in notesRuns.Keys.ToArray()) CancelNotes(id);
         foreach (var id in polishRuns.Keys.ToArray()) CancelPolish(id);
         if (IsListening) Meeting!.Stop();
         Store.Flush();
+        Recognizer?.Dispose();
+        lock (voiceprintsGate) { sharedVoiceprints?.Dispose(); sharedVoiceprints = null; }
     }
 }

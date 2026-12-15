@@ -164,6 +164,7 @@ public partial class SettingsWindow : Window
         s.HideFromCaptures = Capturable.IsChecked == true;
         if (TagOf(TemplateDefaultBox) is { Length: > 0 } tid) s.DefaultTemplateId = tid;
         s.ListenMicId = TagOf(ListenMicBox) is { Length: > 0 } room ? room : null;
+        s.MicAutoGain = MicAutoGainOn.IsChecked == true;
         var nextSpeechLang = SanqiuTingji.Speech.Recognizer.NormalizeLanguage(TagOf(SpeechLanguageBox));
         var speechLangChanged = !string.Equals(s.SpeechLanguage, nextSpeechLang, StringComparison.OrdinalIgnoreCase);
         s.SpeechLanguage = nextSpeechLang;
@@ -627,6 +628,8 @@ public partial class SettingsWindow : Window
         var mic = model.Settings.ListenMic;
         ListenMicOn.IsChecked = mic;
         ListenMicRow.Visibility = mic ? Visibility.Visible : Visibility.Collapsed;
+        MicAutoGainOn.IsChecked = model.Settings.MicAutoGain;
+        MicAutoGainOn.Visibility = mic ? Visibility.Visible : Visibility.Collapsed;
         UiText.Set(FromHelp, "Text", () => mic
             ? L.T("电脑放出来的声音（对方）和麦克风（你自己、会议室里的人）分开识别，两边同时说话也都能记下。用音箱外放时，麦克风收到的回声会自动去掉，同一句不会记两遍。")
             : L.T("只听电脑放出来的声音，你自己和身边的人说的话不会记下来。"));
@@ -676,6 +679,116 @@ public partial class SettingsWindow : Window
             ? $"当前已保存 {count} 场会议录音，共占用 {MeetingAudioStore.FormatSize(bytes)}（约 14～18 MB/小时；清理录音不会删除逐字稿和纪要）。"
             : "当前暂无保存的会议录音（开启后，新会议和导入音视频会自动保存轻量 M4A 录音以支持原声回放）。";
         CleanAudioBtn.IsEnabled = count > 0;
+        var customRoot = Paths.IsCustomDataRoot;
+        DataRootPathText.Text = customRoot
+            ? $"当前数据与模型位置：{Paths.Roaming}"
+            : $"当前数据位置：{Paths.Roaming} · 模型位置：{Paths.Models}";
+        ResetDataRootBtn.Visibility = customRoot ? Visibility.Visible : Visibility.Collapsed;
+        MigrateDataBtn.IsEnabled = !migratingData;
+        ResetDataRootBtn.IsEnabled = !migratingData;
+    }
+
+    private bool migratingData;
+
+    private async void MigrateData_Click(object sender, RoutedEventArgs e)
+    {
+        if (migratingData) return;
+        if (model.HasActiveTasks)
+        {
+            model.Say(L.T("请先结束当前会议或等待导入、纪要与精校任务完成后再迁移目录。"));
+            return;
+        }
+        var dialog = new Microsoft.Win32.OpenFolderDialog
+        {
+            Title = L.T("选择新的数据与模型存放位置（如 D 盘文件夹）"),
+            Multiselect = false,
+        };
+        if (dialog.ShowDialog(this) != true || string.IsNullOrWhiteSpace(dialog.FolderName)) return;
+
+        var target = DataRoot.ResolveTargetDirectory(dialog.FolderName);
+        var validationError = DataRoot.ValidateCustomTarget(target);
+        if (validationError != null)
+        {
+            model.Say(validationError);
+            return;
+        }
+
+        var (files, bytes) = DataRoot.EstimateManagedSize();
+        var sizeLabel = DataRoot.FormatSize(bytes);
+        if (!Dialog.Confirm(this, L.T("迁移数据与模型目录？"),
+                L.F("将把会议记录、录音、词库、设置与本地模型（{0} 个文件，约 {1}）迁移至：\n{2}\n\n校验完成后自动重启三秋听记生效；如迁移中断将保留原目录不变。", files, sizeLabel, target),
+                L.T("开始迁移"), danger: false, defaultCancel: true)) return;
+
+        await RunMigrationAsync(() => DataRoot.MigrateToCustomRoot(target, progress: ReportMigrationProgress));
+    }
+
+    private async void ResetDataRoot_Click(object sender, RoutedEventArgs e)
+    {
+        if (migratingData || !Paths.IsCustomDataRoot) return;
+        if (model.HasActiveTasks)
+        {
+            model.Say(L.T("请先结束当前会议或等待导入、纪要与精校任务完成后再迁移目录。"));
+            return;
+        }
+        var (files, bytes) = DataRoot.EstimateManagedSize();
+        if (!Dialog.Confirm(this, L.T("恢复默认存储位置？"),
+                L.F("将把会议记录、录音、词库与本地模型（{0} 个文件，约 {1}）迁回系统默认目录，完成后自动重启三秋听记生效。", files, DataRoot.FormatSize(bytes)),
+                L.T("确认恢复"), danger: false, defaultCancel: true)) return;
+
+        await RunMigrationAsync(() => DataRoot.MigrateToDefault(progress: ReportMigrationProgress));
+    }
+
+    private void ReportMigrationProgress(DataRoot.MigrationProgress p)
+    {
+        var pct = (int)Math.Round(p.Fraction * 100);
+        Dispatcher.BeginInvoke(() =>
+        {
+            MigrationStatusText.Visibility = Visibility.Visible;
+            MigrationStatusText.Text = string.IsNullOrEmpty(p.CurrentItem)
+                ? $"正在完成迁移… {pct}%"
+                : $"正在迁移目录（{pct}% · {p.CopiedFiles}/{p.TotalFiles}）：{p.CurrentItem}";
+        });
+    }
+
+    private async Task RunMigrationAsync(Func<DataRoot.MigrationResult> work)
+    {
+        migratingData = true;
+        MigrateDataBtn.IsEnabled = false;
+        ResetDataRootBtn.IsEnabled = false;
+        CleanAudioBtn.IsEnabled = false;
+        ImportModelsBtn.IsEnabled = false;
+        MigrationStatusText.Visibility = Visibility.Visible;
+        MigrationStatusText.Text = "正在准备迁移并释放本地模型句柄…";
+        try
+        {
+            model.Store.Flush();
+            model.SaveSettings();
+            await Task.Run(model.ReleaseNativeModelsNow);
+
+            var result = await Task.Run(work);
+            if (!result.Success)
+            {
+                MigrationStatusText.Visibility = Visibility.Collapsed;
+                model.Say(L.T("目录迁移失败：") + (result.Error ?? L.T("未知错误")));
+                return;
+            }
+
+            MigrationStatusText.Text = result.LeftoverCount > 0
+                ? $"迁移完成，正在重启生效（旧目录有 {result.LeftoverCount} 个被占用文件可稍后自行清理）…"
+                : "迁移完成，正在重启三秋听记以启用新目录…";
+            ((App)Application.Current).RestartApplication();
+        }
+        catch (Exception ex)
+        {
+            MigrationStatusText.Visibility = Visibility.Collapsed;
+            model.Say(L.T("目录迁移失败：") + ex.Message);
+        }
+        finally
+        {
+            migratingData = false;
+            ImportModelsBtn.IsEnabled = true;
+            RenderModels();
+        }
     }
 
     private void CleanAllAudio_Click(object sender, RoutedEventArgs e)

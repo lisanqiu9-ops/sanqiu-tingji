@@ -13,19 +13,58 @@ namespace SanqiuTingji;
 /// A name the AI found for a voice, and the line it is based on ("00:06 “Sure, Emma…”").
 public sealed record VoiceGuess(string Name, string Evidence);
 
-/// Voiceprints: unit length.
+/// Voiceprints: unit length. Supports transparent lazy reload after idle unload.
 public sealed class Voiceprints : IDisposable
 {
     public const double MinSeconds = 0.5;
     /// Longer lines are cut: 20 s is plenty to know a voice and bounds the work.
     public const double MaxSeconds = 20;
-    private readonly SpeakerEmbeddingExtractor extractor;
+    private readonly ModelStore models;
+    private SpeakerEmbeddingExtractor? extractor;
     private readonly object gate = new();
+    private bool disposed;
 
-    public Voiceprints(ModelStore models)
+    public bool IsLoaded { get { lock (gate) return extractor != null; } }
+
+    public Voiceprints(ModelStore models, bool eagerLoad = true)
+    {
+        this.models = models;
+        if (eagerLoad) extractor = Build(models);
+    }
+
+    private static SpeakerEmbeddingExtractor Build(ModelStore models)
     {
         var config = new SpeakerEmbeddingExtractorConfig { Model = models.Speaker, NumThreads = 4, Provider = "cpu", Debug = 0 };
-        extractor = new SpeakerEmbeddingExtractor(config);
+        return new SpeakerEmbeddingExtractor(config);
+    }
+
+    private SpeakerEmbeddingExtractor EnsureLoadedLocked()
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (extractor != null) return extractor;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        extractor = Build(models);
+        Log.Debug($"voiceprints: loaded in {watch.ElapsedMilliseconds} ms");
+        return extractor;
+    }
+
+    /// Releases the native CAM++ extractor while idle without permanently disposing this wrapper.
+    public bool TryUnload()
+    {
+        if (!Monitor.TryEnter(gate, 0)) return false;
+        try
+        {
+            if (disposed || extractor == null) return false;
+            var old = extractor;
+            extractor = null;
+            old.Dispose();
+            Log.Debug("voiceprints: unloaded while idle");
+            return true;
+        }
+        finally
+        {
+            Monitor.Exit(gate);
+        }
     }
 
     public float[]? Embed(float[] samples)
@@ -35,11 +74,12 @@ public sealed class Voiceprints : IDisposable
         var clip = samples.Length > max ? samples[..max] : samples;
         lock (gate)
         {
-            using var stream = extractor.CreateStream();
+            var engine = EnsureLoadedLocked();
+            using var stream = engine.CreateStream();
             stream.AcceptWaveform(Recognizer.SampleRate, clip);
             stream.InputFinished();
-            if (!extractor.IsReady(stream)) return null;
-            var v = extractor.Compute(stream);
+            if (!engine.IsReady(stream)) return null;
+            var v = engine.Compute(stream);
             double norm = 0;
             foreach (var x in v) norm += x * x;
             if (norm <= 0) return null;
@@ -49,7 +89,15 @@ public sealed class Voiceprints : IDisposable
         }
     }
 
-    public void Dispose() => extractor.Dispose();
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            disposed = true;
+            extractor?.Dispose();
+            extractor = null;
+        }
+    }
 }
 
 /// Groups voiceprints as lines arrive, never revising a line already labelled. A line joins the
