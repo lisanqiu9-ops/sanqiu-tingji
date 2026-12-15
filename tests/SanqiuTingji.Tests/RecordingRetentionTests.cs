@@ -288,4 +288,77 @@ public sealed class RecordingRetentionTests : IDisposable
         Assert.Null(MeetingAudioStore.FindAudioPath(disk, id));
         Assert.Equal(wholeMeeting, disk.Get(id) == null);
     }
+
+    [Fact]
+    public void OrphanedSessionMixRecoversOverCorruptLegacyM4aAndFixesSidebarBadge()
+    {
+        var store = Open();
+        var id = store.Begin().Id;
+        store.Mutate(id, s => s.Lines.Add(new TranscriptLine { Id = "1", Src = "测试会议" }));
+        store.End();
+        var dir = store.Folder(id);
+        var corruptM4a = Path.Combine(dir, MeetingAudioStore.CompressedName);
+        File.WriteAllBytes(corruptM4a, new byte[4096]);
+        var orphanMix = Wav(dir, ".mix-tmp", 32000);
+
+        Assert.False(Directory.Exists(Raw));
+        Assert.False(MeetingAudioStore.HasAudioFile(store, id));
+        Assert.Null(MeetingAudioStore.FindAudioPath(store, id));
+        Assert.True(MeetingAudioStore.HasPendingRecovery(store, Raw));
+
+        var statuses = new List<RecordingStatus>();
+        var report = MeetingAudioStore.RecoverInterruptedRecordings(store, Raw, recoverLegacy: false,
+            onStatus: (sid, st) => { if (sid == id) statuses.Add(st); });
+
+        Assert.Equal(1, report.RecoveredCount);
+        Assert.Equal(0, report.FailedCount);
+        Assert.Equal(new[] { RecordingStatus.Saving, RecordingStatus.Saved }, statuses);
+        Assert.False(File.Exists(orphanMix));
+        Assert.NotNull(MeetingAudioStore.FindAudioPath(Open(), id));
+        Assert.True(MeetingAudioStore.HasAudioFile(Open(), id));
+        Assert.True(Open().Get(id)!.HasAudio);
+        Assert.Single(Directory.GetFiles(dir, ".audio-backup-*"));
+        Assert.False(MeetingAudioStore.HasPendingRecovery(Open(), Raw));
+        Assert.Equal(0, MeetingAudioStore.RecoverInterruptedRecordings(Open(), Raw, recoverLegacy: false).RecoveredCount);
+    }
+
+    [Fact]
+    public void HasAudioFileTurnsFalseAfterCommittedFileCorruptsAndGetsProbed()
+    {
+        var store = Open();
+        var id = store.Begin().Id;
+        store.Mutate(id, s => s.Lines.Add(new TranscriptLine { Id = "1", Src = "测试" }));
+        store.End();
+        Assert.True(MeetingAudioStore.SaveFromSamples(store, id, Tone()));
+        Assert.True(MeetingAudioStore.HasAudioFile(store, id));
+
+        var path = MeetingAudioStore.FindAudioPath(store, id)!;
+        File.WriteAllBytes(path, new byte[512]);
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5));
+
+        Assert.Null(MeetingAudioStore.FindAudioPath(store, id));
+        Assert.False(MeetingAudioStore.HasAudioFile(store, id));
+    }
+
+    [Fact]
+    public void OrphanedSessionMixSurvivesMetadataFailureAndDeletePreventsResurrection()
+    {
+        var store = Open();
+        var id = store.Begin().Id;
+        store.Mutate(id, s => s.Lines.Add(new TranscriptLine { Id = "1", Src = "测试" }));
+        store.End();
+        var orphanMix = Wav(store.Folder(id), ".mix-tmp", 32000);
+
+        using (File.OpenRead(Path.Combine(store.Folder(id), "session.json")))
+        {
+            var failed = MeetingAudioStore.RecoverInterruptedRecordings(store, Raw, recoverLegacy: false);
+            Assert.Equal(1, failed.FailedCount);
+            Assert.True(File.Exists(orphanMix));
+        }
+        store.Flush();
+        Assert.True(MeetingAudioStore.DeleteAudio(store, id) > 0);
+        Assert.False(File.Exists(orphanMix));
+        Assert.Equal(0, MeetingAudioStore.RecoverInterruptedRecordings(Open(), Raw, recoverLegacy: false).RecoveredCount);
+        Assert.Null(MeetingAudioStore.FindAudioPath(Open(), id));
+    }
 }

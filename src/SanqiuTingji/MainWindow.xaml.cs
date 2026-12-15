@@ -285,7 +285,7 @@ public partial class MainWindow : Window
                     $"{stamp} · {Minutes(s)} · {L.F("{0} 句", s.Lines.Count)}")
                 {
                     Archived = model.Store.IsArchived(s.Id),
-                    HasAudio = SanqiuTingji.Audio.MeetingAudioStore.HasAudioFile(model.Store, s.Id),
+                    HasAudio = s.Id != model.LiveSessionId && SanqiuTingji.Audio.MeetingAudioStore.HasAudioFile(model.Store, s.Id),
                     UserNoteCount = s.UserNotes?.Count ?? 0,
                 };
             })

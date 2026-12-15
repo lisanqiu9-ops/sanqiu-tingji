@@ -484,15 +484,28 @@ public sealed class AppModel
             Say(L.T("会议记录未写入磁盘，正在自动重试。请检查磁盘空间或写入权限。"));
             StateChanged?.Invoke();
         });
-        if (!preview && System.IO.Directory.Exists(Paths.Recordings))
+        if (!preview && MeetingAudioStore.HasPendingRecovery(Store, Paths.Recordings))
         {
             var recoverLegacy = Settings.SaveMeetingAudio;
             _ = Task.Run(() =>
             {
-                var report = MeetingAudioStore.RecoverInterruptedRecordings(Store, Paths.Recordings, recoverLegacy);
+                var report = MeetingAudioStore.RecoverInterruptedRecordings(
+                    Store,
+                    Paths.Recordings,
+                    recoverLegacy,
+                    onStatus: (id, status) => Ui(() =>
+                    {
+                        if (status == RecordingStatus.Saved) recordingStatus.Remove(id);
+                        else recordingStatus[id] = status;
+                        StateChanged?.Invoke();
+                    }));
                 Ui(() =>
                 {
-                    if (report.RecoveredCount > 0) Say(L.F("已恢复 {0} 场会议录音。", report.RecoveredCount));
+                    if (report.RecoveredCount > 0)
+                    {
+                        Say(L.F("已恢复 {0} 场会议录音。", report.RecoveredCount));
+                        StateChanged?.Invoke();
+                    }
                     if (report.FailedCount == 0) return;
                     foreach (var id in report.FailedSessionIds) recordingStatus[id] = RecordingStatus.RetryPending;
                     Say(L.F("{0} 场录音仍待恢复。请检查空间和权限后重启听记。", report.FailedCount));

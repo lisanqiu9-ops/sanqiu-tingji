@@ -127,6 +127,15 @@ public partial class MainWindow
         var hasAudio = audioPath != null && session.Id != model.LiveSessionId;
 
         if (TabAudioDot != null) TabAudioDot.Visibility = hasAudio ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var group in treeGroups)
+        {
+            var match = group.Children.FirstOrDefault(r => r.Id == session.Id);
+            if (match != null)
+            {
+                if (match.HasAudio != hasAudio) match.HasAudio = hasAudio;
+                break;
+            }
+        }
 
         if (sessionSwitched && loadedAudioSessionId != session.Id)
             StopAndCloseAudio();

@@ -11,10 +11,11 @@ public static class MeetingAudioStore
 {
     public const string CompressedName = "audio.m4a";
     public const string FallbackName = "audio.wav";
+    internal const string MixTempName = ".mix-tmp.wav";
 
     private static readonly object MfGate = new();
     private static bool mfStarted;
-    private static readonly ConcurrentDictionary<string, (long Length, DateTime Modified)> Playable = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, (long Length, DateTime Modified, bool Ok)> Playable = new(StringComparer.OrdinalIgnoreCase);
 
     private static void EnsureMediaFoundation()
     {
@@ -41,20 +42,31 @@ public static class MeetingAudioStore
 
     private static Playback Probe(string path, double? expectedSeconds = null)
     {
+        (long Length, DateTime Modified)? stamp = null;
         try
         {
             var file = new FileInfo(path);
             if (!file.Exists || file.Length < 44) return Playback.Unknown;
-            var stamp = (file.Length, file.LastWriteTimeUtc);
-            if (expectedSeconds == null && Playable.TryGetValue(path, out var cached) && cached == stamp) return Playback.Match;
+            stamp = (file.Length, file.LastWriteTimeUtc);
+            if (expectedSeconds == null && Playable.TryGetValue(path, out var cached)
+                && cached.Length == stamp.Value.Length && cached.Modified == stamp.Value.Modified)
+                return cached.Ok ? Playback.Match : Playback.Unknown;
             bool wav = path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase);
             if (!wav) EnsureMediaFoundation();
             using WaveStream reader = wav ? new WaveFileReader(path) : new MediaFoundationReader(path);
             var declared = reader.TotalTime.TotalSeconds;
-            if (declared <= 0 || reader.WaveFormat.AverageBytesPerSecond <= 0) return Playback.Unknown;
+            if (declared <= 0 || reader.WaveFormat.AverageBytesPerSecond <= 0)
+            {
+                if (expectedSeconds == null) Playable[path] = (stamp.Value.Length, stamp.Value.Modified, false);
+                return Playback.Unknown;
+            }
             var buffer = new byte[32768];
             long decoded = reader.Read(buffer, 0, buffer.Length);
-            if (decoded <= 0) return Playback.Unknown;
+            if (decoded <= 0)
+            {
+                if (expectedSeconds == null) Playable[path] = (stamp.Value.Length, stamp.Value.Modified, false);
+                return Playback.Unknown;
+            }
             if (expectedSeconds is { } expected)
             {
                 int read;
@@ -66,10 +78,15 @@ public static class MeetingAudioStore
                 if (seconds < expected - tolerance) return Playback.Shorter;
                 if (seconds > expected + tolerance) return Playback.Longer;
             }
-            else Playable[path] = stamp;
+            else Playable[path] = (stamp.Value.Length, stamp.Value.Modified, true);
             return Playback.Match;
         }
-        catch { return Playback.Unknown; }
+        catch (Exception e)
+        {
+            if (expectedSeconds == null && stamp is { } s && e is not (IOException or UnauthorizedAccessException))
+                Playable[path] = (s.Length, s.Modified, false);
+            return Playback.Unknown;
+        }
     }
 
     // If cleanup left just the short channel, the existing mix may be much longer. A file we can't
@@ -103,15 +120,46 @@ public static class MeetingAudioStore
     }
 
     /// Cheap presence hint for list rows only, never a commit/recovery decision.
+    /// Respects cached decode failures and verifies uncommitted files once so a corrupt half-written
+    /// audio.m4a (from an interrupted legacy encode) never falsely shows "有录音" in the sidebar.
     public static bool HasAudioFile(SessionStore store, string sessionId)
     {
         var dir = store.Folder(sessionId);
-        static bool Present(string path)
+        var committed = store.Get(sessionId)?.HasAudio == true;
+        var hasCandidate = false;
+        foreach (var name in new[] { CompressedName, FallbackName })
         {
-            try { return new FileInfo(path) is { Exists: true, Length: > 44 }; }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+            var path = Path.Combine(dir, name);
+            FileInfo file;
+            try
+            {
+                file = new FileInfo(path);
+                if (!file.Exists || file.Length <= 44) continue;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
+            hasCandidate = true;
+            if (Playable.TryGetValue(path, out var cached)
+                && cached.Length == file.Length && cached.Modified == file.LastWriteTimeUtc)
+            {
+                if (cached.Ok) return true;
+                continue;
+            }
+            if (committed) return true;
         }
-        return Present(Path.Combine(dir, CompressedName)) || Present(Path.Combine(dir, FallbackName));
+        return hasCandidate && FindAudioPath(store, sessionId) != null;
+    }
+
+    /// True when either the recordings staging folder exists or any closed session still has an
+    /// orphaned `.mix-tmp.wav` left behind by an interrupted encode.
+    public static bool HasPendingRecovery(SessionStore store, string recordingsDir)
+    {
+        if (Directory.Exists(recordingsDir)) return true;
+        foreach (var s in store.All)
+        {
+            if (s.Id == store.LiveId) continue;
+            if (File.Exists(Path.Combine(store.Folder(s.Id), MixTempName))) return true;
+        }
+        return false;
     }
 
     public static (int SessionsWithAudio, long TotalBytes) StorageStats(SessionStore store) => StorageStats(store, out _);
@@ -148,7 +196,7 @@ public static class MeetingAudioStore
     {
         var inputs = wavPaths.OfType<string>().ToArray();
         if (inputs.Length is < 1 or > 2) return false;
-        return Save(store, sessionId, ".mix-tmp.wav", mixed =>
+        return Save(store, sessionId, MixTempName, mixed =>
         {
             // Don't quietly lose a missing, busy or malformed second channel.
             var expected = inputs.Max(path => { using var r = new RecordingReader(path); return r.Seconds; });
@@ -232,6 +280,52 @@ public static class MeetingAudioStore
         }
     }
 
+    private static bool SaveFromExistingMix(SessionStore store, string id, string mixPath, double seconds,
+        PendingRecording claim, string? unverified)
+    {
+        if (store.Get(id) == null || claim.Cancelled) return false;
+        var dir = store.Folder(id);
+        var aac = Path.Combine(dir, ".encode-tmp.m4a");
+        try
+        {
+            if (seconds <= 0 || Probe(mixPath, seconds) != Playback.Match) return false;
+            var compressed = TryEncode(mixPath, aac, seconds);
+            return Publish(store, id, claim, () =>
+            {
+                var target = Path.Combine(dir, compressed ? CompressedName : FallbackName);
+                var other = Path.Combine(dir, compressed ? FallbackName : CompressedName);
+                var ready = compressed ? aac : mixPath;
+                var backup = unverified == null ? null : Path.Combine(dir, $".audio-backup-{Guid.NewGuid():N}{Path.GetExtension(unverified)}");
+                if (unverified == target)
+                {
+                    if (compressed) File.Replace(ready, target, backup);
+                    else
+                    {
+                        File.Move(target, backup!);
+                        File.Copy(ready, target, true);
+                    }
+                }
+                else
+                {
+                    if (unverified == other) File.Move(other, backup!);
+                    if (compressed) File.Move(ready, target, true);
+                    else File.Copy(ready, target, true);
+                }
+                Playable.TryRemove(target, out _);
+                if (File.Exists(other)) File.Delete(other);
+            });
+        }
+        catch (Exception e)
+        {
+            Log.Debug($"audio store: orphan mix recovery failed {e.GetType().Name}");
+            return false;
+        }
+        finally
+        {
+            PendingRecording.TryDelete(aac);
+        }
+    }
+
     private static bool Publish(SessionStore store, string id, PendingRecording claim, Action? replace = null)
     {
         var published = false;
@@ -305,7 +399,11 @@ public static class MeetingAudioStore
             store.DiscardPendingRecording(sessionId);
             var dir = store.Folder(sessionId);
             string[] backups = Directory.Exists(dir) ? Directory.GetFiles(dir, ".audio-backup-*") : [];
-            foreach (var path in backups.Append(Path.Combine(dir, CompressedName)).Append(Path.Combine(dir, FallbackName)))
+            foreach (var path in backups
+                .Append(Path.Combine(dir, CompressedName))
+                .Append(Path.Combine(dir, FallbackName))
+                .Append(Path.Combine(dir, MixTempName))
+                .Append(Path.Combine(dir, ".encode-tmp.m4a")))
             {
                 if (!File.Exists(path)) continue;
                 var len = new FileInfo(path).Length;
@@ -462,10 +560,17 @@ public static class MeetingAudioStore
     }
 
     public static RecoveryReport RecoverInterruptedRecordings(SessionStore store, string recordingsDir) =>
-        RecoverInterruptedRecordings(store, recordingsDir, recoverLegacy: true);
+        RecoverInterruptedRecordings(store, recordingsDir, recoverLegacy: true, onStatus: null);
 
     /// Old releases mixed both uses in the root. When consent is uncertain leave those files alone.
-    public static RecoveryReport RecoverInterruptedRecordings(SessionStore store, string recordingsDir, bool recoverLegacy)
+    public static RecoveryReport RecoverInterruptedRecordings(SessionStore store, string recordingsDir, bool recoverLegacy) =>
+        RecoverInterruptedRecordings(store, recordingsDir, recoverLegacy, onStatus: null);
+
+    /// Recovers both staged raw channels in `recordingsDir` and orphaned `.mix-tmp.wav` files left
+    /// inside session folders by an interrupted encode (including legacy versions that wrote directly
+    /// to `audio.m4a`).
+    public static RecoveryReport RecoverInterruptedRecordings(SessionStore store, string recordingsDir, bool recoverLegacy,
+        Action<string, RecordingStatus>? onStatus)
     {
         store.RecordingDirectory = recordingsDir;
         var recovered = new List<string>();
@@ -508,13 +613,17 @@ public static class MeetingAudioStore
 
                     var complete = HasCompleteMix(store.Folder(id), duration, out var unverified);
                     var alreadySaved = complete && store.Get(id)?.HasAudio == true;
+                    if (!complete) onStatus?.Invoke(id, RecordingStatus.Saving);
                     clean = complete ? Publish(store, id, item) : SaveFromChannels(store, id, paths, item, unverified);
                     if (clean && !alreadySaved) recovered.Add(id);
+                    if (clean) onStatus?.Invoke(id, RecordingStatus.Saved);
                     if (!clean && !item.Cancelled) failed.Add(id);
+                    if (!clean && !item.Cancelled) onStatus?.Invoke(id, RecordingStatus.RetryPending);
                 }
                 catch (Exception e)
                 {
                     if (!item.Cancelled) failed.Add(id);
+                    if (!item.Cancelled) onStatus?.Invoke(id, RecordingStatus.RetryPending);
                     Log.Debug($"audio: recovery failed {e.GetType().Name}");
                 }
                 finally { item.Release(clean); }
@@ -525,7 +634,70 @@ public static class MeetingAudioStore
                 try { Directory.Delete(dir, recursive: false); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
+        RecoverOrphanedSessionMixes(store, recordingsDir, recovered, failed, onStatus);
         return new RecoveryReport(recovered.Count, recovered) { FailedSessionIds = failed };
+    }
+
+    private static void RecoverOrphanedSessionMixes(SessionStore store, string recordingsDir,
+        List<string> recovered, List<string> failed, Action<string, RecordingStatus>? onStatus)
+    {
+        var seen = new HashSet<string>(recovered, StringComparer.OrdinalIgnoreCase);
+        foreach (var id in failed) seen.Add(id);
+        foreach (var session in store.All)
+        {
+            var id = session.Id;
+            if (string.IsNullOrWhiteSpace(id) || store.LiveId == id || !seen.Add(id)) continue;
+            var dir = store.Folder(id);
+            var mixPath = Path.Combine(dir, MixTempName);
+            if (!File.Exists(mixPath)) continue;
+            var item = PendingRecording.Claim(recordingsDir, id, PendingRecording.Keep);
+            if (item == null) continue;
+            var clean = false;
+            try
+            {
+                if (store.LiveId == id || !File.Exists(mixPath)) continue;
+                if (item.Cancelled)
+                {
+                    PendingRecording.TryDelete(mixPath);
+                    clean = true;
+                    continue;
+                }
+                var duration = InspectChannels([mixPath]);
+                if (duration <= 0)
+                {
+                    PendingRecording.TryDelete(mixPath);
+                    clean = true;
+                    continue;
+                }
+                var complete = HasCompleteMix(dir, duration, out var unverified);
+                var alreadySaved = complete && store.Get(id)?.HasAudio == true;
+                if (!complete) onStatus?.Invoke(id, RecordingStatus.Saving);
+                clean = complete
+                    ? Publish(store, id, item)
+                    : SaveFromExistingMix(store, id, mixPath, duration, item, unverified);
+                if (clean)
+                {
+                    PendingRecording.TryDelete(mixPath);
+                    if (!alreadySaved) recovered.Add(id);
+                    onStatus?.Invoke(id, RecordingStatus.Saved);
+                }
+                else if (!item.Cancelled)
+                {
+                    failed.Add(id);
+                    onStatus?.Invoke(id, RecordingStatus.RetryPending);
+                }
+            }
+            catch (Exception e)
+            {
+                if (!item.Cancelled)
+                {
+                    failed.Add(id);
+                    onStatus?.Invoke(id, RecordingStatus.RetryPending);
+                }
+                Log.Debug($"audio: orphan mix recovery failed {e.GetType().Name}");
+            }
+            finally { item.Release(clean); }
+        }
     }
 
     private static double InspectChannels(string[] paths)
