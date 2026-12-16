@@ -11,6 +11,8 @@ public sealed record Recognized(string Text, string Lang, string[]? Tokens = nul
     // neither a guessed language nor a spelling fix may hide evidence of another language.
     internal string? RecognizerTag { get; init; }
     internal string? OriginalText { get; init; }
+    // Only kept for this decode when ITN changed the character offsets.
+    internal string? BeforeItn { get; init; }
     private static readonly char[] Enders = ['。', '？', '！', '?', '!', '.'];
     private static readonly char[] TrailingClosers = ['”', '’', '」', '』', '）', ')', '"', '\'', '》', '】', ']'];
 
@@ -332,7 +334,8 @@ public sealed class Recognizer : IDisposable
 
     private Recognized BuildResult(OfflineRecognizerResult r)
     {
-        var original = ChineseItn.Normalize(r.Text.Trim());
+        var decoded = r.Text.Trim();
+        var original = ChineseItn.Normalize(decoded);
         var text = original;
         IReadOnlyList<TermFix>? fixes = null;
         if (Fix != null && text.Length > 0)
@@ -342,7 +345,7 @@ public sealed class Recognizer : IDisposable
         }
         var tag = LangTag(r);
         return new Recognized(text, Languages.FromRecognizer(tag, text), r.Tokens, r.Timestamps, fixes is { Count: > 0 } ? fixes : null)
-        { RecognizerTag = tag, OriginalText = text == original ? null : original };
+        { RecognizerTag = tag, OriginalText = text == original ? null : original, BeforeItn = decoded == original ? null : decoded };
     }
 
     /// The result's language tag ("<|zh|>"), on sherpa-onnx versions that report it.

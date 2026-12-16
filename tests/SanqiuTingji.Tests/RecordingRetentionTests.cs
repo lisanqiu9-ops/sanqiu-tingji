@@ -102,6 +102,34 @@ public sealed class RecordingRetentionTests : IDisposable
     }
 
     [Fact]
+    public async Task SpeakerReviewCannotOverwriteAnEditMadeDuringReview()
+    {
+        var store = Open();
+        var meeting = Controller(store, new AppSettings { SaveMeetingAudio = true, RedoSpeakers = true });
+        var reviewed = false;
+        var id = "";
+        meeting.Redo = (_, _, _) =>
+        {
+            reviewed = true;
+            store.Mutate(id, s => s.Lines[0].Src = "手动修正后的文字");
+            return new MeetingRedo.Plan(new()
+            {
+                ["0"] = [new(0, 1, "你好", "zh-CN", 0), new(1, 2, "好的", "zh-CN", 1)]
+            }, 0, 1);
+        };
+        id = meeting.BeginSession().Id;
+        for (int i = 0; i < 4; i++) store.Mutate(id, s => s.Lines.Add(new TranscriptLine
+            { Id = i.ToString(), Src = "你好好的", T = i * 2, End = i * 2 + 2 }));
+        meeting.Record(0, Tone());
+        meeting.Stop();
+        await meeting.RecordingCompletion;
+        Assert.True(reviewed);
+        var lines = store.Get(id)!.Lines;
+        Assert.Equal("手动修正后的文字", lines[0].Src);
+        Assert.Equal(4, lines.Count);
+    }
+
+    [Fact]
     public async Task FailedMixSurvivesReviewAndRestartAndOnlyRecoversOnce()
     {
         var store = Open();

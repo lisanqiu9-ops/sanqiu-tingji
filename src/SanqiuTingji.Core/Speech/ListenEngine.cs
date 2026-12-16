@@ -635,26 +635,17 @@ public sealed class ListenEngine : IDisposable
         var edges = new List<int> { 0 };
         edges.AddRange(points);
         edges.Add(samples.Length);
-        List<Recognized>? splitRecognized = null;
-        if (points.Count > 0)
-        {
-            var splitSeconds = points.Select(p => p / (double)rate).ToList();
-            splitRecognized = whole.TrySplitAtSentenceBoundaries(splitSeconds, recognizer.Fix);
-        }
+        var aligned = points.Count > 0 ? TurnText.Align(whole, points) : null;
         var said = false;
         for (var k = 0; k + 1 < edges.Count; k++)
         {
             var piece = points.Count == 0 ? samples : samples[edges[k]..edges[k + 1]];
-            // Reuse the initial decode when there is one piece or every turn cut aligns with a sentence boundary.
-            var r = points.Count == 0
-                ? whole
-                : splitRecognized != null
-                    ? splitRecognized[k]
-                    : RecognizeWithLeadingPad(piece);
+            var reused = aligned == null ? whole : aligned[k];
+            var r = reused ?? RecognizeWithLeadingPad(piece);
             var text = DisplayText(r.Text);
             var last = k + 2 == edges.Count;
             Log.Debug($"listen: final [{c.Index}] {piece.Length / (double)rate:F1} s audio, {text.Length} chars, {r.Lang}" +
-                      (points.Count > 0 ? $", part {k + 1}/{edges.Count - 1} (speaker changed{(splitRecognized != null ? ", reused" : "")})" : "") +
+                      (points.Count > 0 ? $", part {k + 1}/{edges.Count - 1} (speaker changed{(reused != null ? ", reused" : "")})" : "") +
                       $", {watch.ElapsedMilliseconds} ms{(cut && last ? " (cut)" : "")}");
             if (MeetingOriginalsOnly ? !MeetingTranscript.Allows(r) : !text.Any(char.IsLetter))
             {

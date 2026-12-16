@@ -59,6 +59,9 @@ public static class MeetingRedo
 
     private const int Rate = Recognizer.SampleRate;
 
+    internal static bool CanSplit(TranscriptLine line) =>
+        line.ManuallyEdited != true && line.Polish == null && line.RawSrc == null;
+
     public static Plan Run(float[] audio, IReadOnlyList<TranscriptLine> lines, Func<float[], float[]?> embed,
         Func<float[], Recognized> recognize) =>
         Run((from, to) =>
@@ -106,7 +109,7 @@ public static class MeetingRedo
             Recognized? whole = null;
             // Short single-sentence clips (< 2.5 s with no internal sentence break) cannot be split by TurnFinder.
             var hasMultiSentence = CountSentenceEnds(l.Src) >= 2;
-            if (voices.Known >= 2 && (clip.Length >= TurnFinder.MinPart * Rate || (hasMultiSentence && clip.Length >= 2 * TurnFinder.MinSentence * Rate)))
+            if (CanSplit(l) && voices.Known >= 2 && (clip.Length >= TurnFinder.MinPart * Rate || (hasMultiSentence && clip.Length >= 2 * TurnFinder.MinSentence * Rate)))
             {
                 whole = recognize(clip);
                 if (MeetingTranscript.Allows(whole))
@@ -124,12 +127,12 @@ public static class MeetingRedo
             var edges = new List<int> { 0 };
             edges.AddRange(cuts);
             edges.Add(clip.Length);
-            var splitRecognized = whole?.TrySplitAtSentenceBoundaries(cuts.Select(c => c / (double)Rate).ToList());
-            var list = new List<(double, double, string, string, int?)>();
+            var aligned = TurnText.Align(whole!, cuts);
+            var list = new List<(double Start, double End, string Text, string Lang, int? Cluster)>();
             for (var k = 0; k + 1 < edges.Count; k++)
             {
                 var piece = clip[edges[k]..edges[k + 1]];
-                var r = splitRecognized != null ? splitRecognized[k] : recognize(piece);
+                var r = aligned[k] ?? recognize(piece);
                 // A partial split changes what the speaker is quoted as saying. Keep the accepted
                 // live line intact unless the entire replacement is admissible.
                 if (!MeetingTranscript.Allows(r)) { list.Clear(); break; }
@@ -137,7 +140,9 @@ public static class MeetingRedo
                 var vp = k < piecePrints.Count && piecePrints[k] != null ? piecePrints[k] : embed(piece);
                 list.Add((start + edges[k] / (double)Rate, start + edges[k + 1] / (double)Rate, text, r.Lang, Who(vp)));
             }
-            parts[l.Id] = list.Count > 0 ? list : [(start, end, l.Src, l.SrcLang, Who(prints[l.Id]))];
+            // A background speaker check may move wording between rows, never revise it.
+            parts[l.Id] = list.Count > 0 && KeepsWording(l, list.Select(p => p.Text))
+                ? list : [(start, end, l.Src, l.SrcLang, Who(prints[l.Id]))];
         }
 
         // 3. Clusters onto the live voice numbers, so names given during the meeting stay put.
@@ -174,6 +179,24 @@ public static class MeetingRedo
             if (ps.Count > 1 || ps[0].Voice != l.Voice) plan[l.Id] = ps;
         }
         return new Plan(plan, relabelled, split);
+    }
+
+    private static bool KeepsWording(TranscriptLine line, IEnumerable<string> pieces)
+    {
+        // Only whitespace at a new row boundary may disappear. Saved glossary entries
+        // have no offsets, so check every occurrence that could straddle the cut.
+        int at = 0;
+        foreach (var text in pieces)
+        {
+            while (at < line.Src.Length && char.IsWhiteSpace(line.Src[at])) at++;
+            if (!line.Src.AsSpan(at).StartsWith(text, StringComparison.Ordinal)) return false;
+            at += text.Length;
+            if (line.Fixes == null || at == line.Src.Length) continue;
+            foreach (var fix in line.Fixes)
+                for (int i = Math.Max(0, at - fix.To.Length + 1); i < at; i++)
+                    if (line.Src.AsSpan(i).StartsWith(fix.To, StringComparison.Ordinal)) return false;
+        }
+        return line.Src.AsSpan(at).Trim().IsEmpty;
     }
 
     private static int CountSentenceEnds(string text)

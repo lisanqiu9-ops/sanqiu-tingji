@@ -366,7 +366,8 @@ public sealed class MeetingController
     {
         try
         {
-            var snap = store.Snapshot(id);
+            // Freeze the text and voice assignments: Snapshot alone shares mutable lines.
+            var snap = store.SnapshotForGeneration(id);
             var lines = snap?.Lines.Where(l => ofChannel(l.Id)).ToList();
             if (lines == null || Redo == null || lines.Count(l => l.Speaker == "them") < 4) return;
             using var recording = new RecordingReader(path);
@@ -392,24 +393,33 @@ public sealed class MeetingController
                       (paused > TimeSpan.Zero ? $" ({paused.TotalSeconds:F0} s of it paused)" : "") +
                       $", {plan?.Relabelled ?? 0} relabelled, {plan?.Split ?? 0} split");
             if (plan == null || plan.Lines.Count == 0) return;
+            var reviewed = lines.ToDictionary(line => line.Id);
             var added = new List<string>();
+            int relabelled = 0, split = 0;
             store.Mutate(id, s =>
             {
                 var rebuilt = new List<TranscriptLine>();
                 foreach (var l in s.Lines)
                 {
-                    if (!plan.Lines.TryGetValue(l.Id, out var pieces) || pieces.Count == 0)
+                    // The user may have edited or polished a line while this slow pass ran.
+                    if (!plan.Lines.TryGetValue(l.Id, out var pieces) || pieces.Count == 0 ||
+                        !reviewed.TryGetValue(l.Id, out var before) || before.Src != l.Src ||
+                        before.T != l.T || before.End != l.End || before.Voice != l.Voice ||
+                        (pieces.Count > 1 && !MeetingRedo.CanSplit(l)))
                     {
                         rebuilt.Add(l);
                         continue;
                     }
                     if (pieces.Count == 1)
                     {
+                        relabelled++;
                         l.Voice = pieces[0].Voice;
                         rebuilt.Add(l);
                         continue;
                     }
                     // The line held two people: one line each, translated again.
+                    split++;
+                    var fixes = l.Fixes;
                     for (var k = 0; k < pieces.Count; k++)
                     {
                         var p = pieces[k];
@@ -417,6 +427,8 @@ public sealed class MeetingController
                         line.T = p.Start;
                         line.End = p.End;
                         line.Src = p.Text;
+                        var kept = fixes?.Where(f => p.Text.Contains(f.To, StringComparison.Ordinal)).ToList();
+                        line.Fixes = kept is { Count: > 0 } ? kept : null;
                         line.SrcLang = p.Lang;
                         line.DstLang = TargetFor(p.Lang);
                         line.Dst = null;
@@ -427,9 +439,10 @@ public sealed class MeetingController
                 }
                 s.Lines = rebuilt;
             });
+            if (relabelled == 0 && split == 0) return;
             if (settings.TranslationOn) foreach (var lineId in added) TranslateLine(id, lineId);
             if (settings.AiMode == AiEngineMode.CloudApi && settings.AutoCliNotesOnEnd) notes.Generate(id);
-            Redone?.Invoke(id, plan.Relabelled, plan.Split);
+            Redone?.Invoke(id, relabelled, split);
         }
         catch (Exception e)
         {

@@ -154,21 +154,12 @@ public static class MediaImport
                 edges.AddRange(cuts);
                 edges.Add(item.Samples.Length);
 
-                List<Recognized>? splitRecognized = null;
-                if (cuts.Count > 0)
-                {
-                    var splitSeconds = cuts.Select(p => p / (double)rate).ToList();
-                    splitRecognized = whole.TrySplitAtSentenceBoundaries(splitSeconds, recognizer.Fix);
-                }
+                var aligned = cuts.Count > 0 ? TurnText.Align(whole, cuts) : null;
 
                 for (var k = 0; k + 1 < edges.Count; k++)
                 {
                     var piece = cuts.Count == 0 ? item.Samples : item.Samples[edges[k]..edges[k + 1]];
-                    var r = cuts.Count == 0
-                        ? whole
-                        : splitRecognized != null
-                            ? splitRecognized[k]
-                            : recognizer.Recognize(piece);
+                    var r = aligned == null ? whole : aligned[k] ?? recognizer.Recognize(piece);
 
                     var text = HeardText.Clean(r.Text);
                     if (!text.Any(char.IsLetterOrDigit)) continue;
