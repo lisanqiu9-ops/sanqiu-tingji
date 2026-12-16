@@ -137,6 +137,7 @@ public sealed class ListenEngine : IDisposable
         public readonly IAudioSource Source = DeviceBoundary.Wrap(source);
         public readonly RecordingInput Queue = new();
         public bool NewStretch;
+        public int Rejected, Echoes, TooShort, Restored;
         /// The last 30 s heard, as a ring; the microphone channel reads the PC's to tell its echo.
         public readonly float[] History = new float[HistorySeconds * Recognizer.SampleRate];
         public long Fed;
@@ -315,7 +316,7 @@ public sealed class ListenEngine : IDisposable
         config.SileroVad.Threshold = c.Index == 1 ? 0.38f : 0.45f;
         // A reply often follows after only ~0.2–0.3 s: 0.3 s of quiet ends a line, so it starts its own.
         config.SileroVad.MinSilenceDuration = 0.3f;
-        config.SileroVad.MinSpeechDuration = c.Index == 1 ? 0.20f : 0.25f;
+        config.SileroVad.MinSpeechDuration = c.Index == 1 ? 0.12f : 0.16f;
         config.SileroVad.MaxSpeechDuration = MaxSpeech;
         config.SileroVad.WindowSize = 512;
         config.SampleRate = Recognizer.SampleRate;
@@ -352,6 +353,16 @@ public sealed class ListenEngine : IDisposable
         long lastFrom = 0;
         long rejectedStretch = -1;
 
+        bool Commit(float[] samples, long start, bool cut)
+        {
+            var end = start + samples.Length;
+            var restored = SpeechOnset.Restore(history, fed, consumed, ref start, samples);
+            if (restored.Length > samples.Length) c.Restored++;
+            // Never re-admit audio already evaluated, even when filtered as echo or non-speech.
+            consumed = end;
+            return Finish(c, restored, start, cut);
+        }
+
         void FlushTail()
         {
             var fallbackStart = vad.IsSpeechDetected() && runStart >= 0 ? Math.Max(consumed, runStart) : -1;
@@ -367,13 +378,13 @@ public sealed class ListenEngine : IDisposable
                 var skip = (int)Math.Clamp(consumed - start, 0, samples.Length);
                 var end = (int)Math.Clamp(fed - start, 0, samples.Length);
                 if (end <= skip) continue;
-                Finish(c, samples[skip..end], start + skip, false);
+                Commit(samples[skip..end], start + skip, false);
                 gotTail = true;
             }
             // A short detected utterance right at the boundary may never be emitted by Flush.
             // Decode only uncommitted captured audio, with the same language and echo checks.
             if (!gotTail && fallbackStart >= 0 && fed - fallbackStart >= rate / 10)
-                Finish(c, Slice(history, fallbackStart, fed), fallbackStart, false);
+                Commit(Slice(history, fallbackStart, fed), fallbackStart, false);
         }
 
         try
@@ -408,14 +419,19 @@ public sealed class ListenEngine : IDisposable
                     var samples = seg.Samples;
                     long start = epochStart + seg.Start;
                     vad.Pop();
-                    if (start + samples.Length <= consumed + rate / 5) continue;
+                    if (start + samples.Length <= consumed) continue;
+                    if (start + samples.Length - consumed < rate / 10)
+                    {
+                        c.TooShort++;
+                        continue;
+                    }
                     if (start < consumed)
                     {
                         samples = samples[(int)(consumed - start)..];
                         start = consumed;
                     }
                     var cut = samples.Length >= (MaxSpeech - 0.5f) * rate;
-                    var said = Finish(c, samples, start, cut);
+                    var said = Commit(samples, start, cut);
                     // The live line continues from where this piece ended.
                     speechStart = vad.IsSpeechDetected() ? start + samples.Length : -1;
                     runStart = speechStart;
@@ -433,8 +449,8 @@ public sealed class ListenEngine : IDisposable
                     if (runStart < 0) runStart = Math.Max(consumed, fed - (long)(0.6 * rate));
                     if (fed - runStart >= (MaxSpeech + 1) * rate)
                     {
-                        Finish(c, Slice(history, runStart, fed), runStart, true);
-                        consumed = runStart = fed;
+                        Commit(Slice(history, runStart, fed), runStart, true);
+                        runStart = fed;
                         speechStart = fed;
                         lastPartialText = "";
                         lastPartialCost = TimeSpan.Zero;
@@ -505,8 +521,7 @@ public sealed class ListenEngine : IDisposable
                         {
                             var cutAt = from + (long)(end.Seconds * rate);
                             var rest = DisplayText(r.Text[end.Chars..]);
-                            Finish(c, Slice(history, speechStart, cutAt), speechStart, cut: !sentence);
-                            consumed = Math.Max(consumed, cutAt);
+                            Commit(Slice(history, speechStart, cutAt), speechStart, cut: !sentence);
                             runStart = speechStart = cutAt;
                             keptTo = -1;
                             kept = "";
@@ -541,6 +556,8 @@ public sealed class ListenEngine : IDisposable
         finally
         {
             vad.Dispose();
+            Log.Debug($"listen: channel {c.Index} droppedSamples={c.Queue.DroppedSamples}, " +
+                      $"extended={c.Restored}, tooShort={c.TooShort}, rejected={c.Rejected}, echoes={c.Echoes}");
         }
     }
 
@@ -591,6 +608,7 @@ public sealed class ListenEngine : IDisposable
         var whole = RecognizeWithLeadingPad(samples);
         if (MeetingOriginalsOnly && !MeetingTranscript.Allows(whole))
         {
+            c.Rejected++;
             RejectedOriginal?.Invoke(c.Index);
             SetPartial(c, "", "");
             return false;
@@ -640,6 +658,7 @@ public sealed class ListenEngine : IDisposable
                       $", {watch.ElapsedMilliseconds} ms{(cut && last ? " (cut)" : "")}");
             if (MeetingOriginalsOnly ? !MeetingTranscript.Allows(r) : !text.Any(char.IsLetter))
             {
+                c.Rejected++;
                 if (MeetingOriginalsOnly) { RejectedOriginal?.Invoke(c.Index); SetPartial(c, "", ""); }
                 continue;
             }
@@ -647,6 +666,7 @@ public sealed class ListenEngine : IDisposable
             // me answering over it.
             if (IsEcho(c, start + edges[k], piece.Length, text))
             {
+                c.Echoes++;
                 Log.Debug($"listen: {piece.Length / (double)rate:F1} s on the microphone is the speakers' echo, left out");
                 continue;
             }

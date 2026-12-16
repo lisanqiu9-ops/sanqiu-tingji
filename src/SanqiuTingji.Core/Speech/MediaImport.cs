@@ -76,7 +76,7 @@ public static class MediaImport
         vadConfig.SileroVad.Model = models.Vad;
         vadConfig.SileroVad.Threshold = 0.5f;
         vadConfig.SileroVad.MinSilenceDuration = 0.3f;
-        vadConfig.SileroVad.MinSpeechDuration = 0.25f;
+        vadConfig.SileroVad.MinSpeechDuration = 0.16f;
         vadConfig.SileroVad.MaxSpeechDuration = MaxSpeechSeconds;
         vadConfig.SileroVad.WindowSize = 512;
         vadConfig.SampleRate = rate;
@@ -171,7 +171,7 @@ public static class MediaImport
                             : recognizer.Recognize(piece);
 
                     var text = HeardText.Clean(r.Text);
-                    if (!text.Any(char.IsLetter)) continue;
+                    if (!text.Any(char.IsLetterOrDigit)) continue;
 
                     var pieceStart = (item.StartSample + edges[k]) / (double)rate;
                     var pieceEnd = (item.StartSample + edges[k + 1]) / (double)rate;
@@ -219,6 +219,15 @@ public static class MediaImport
             try { queue.CompleteAdding(); } catch { }
         });
 
+        void QueueSpeech(float[] samples, long start, bool cut)
+        {
+            var end = start + samples.Length;
+            samples = SpeechOnset.Restore(history, fed, consumed, ref start, samples);
+            consumed = end;
+            batch.Add(new PendingSpeech(samples, start, cut));
+            if (batch.Count >= BatchSize) FlushBatch();
+        }
+
         source.Start();
         try
         {
@@ -234,17 +243,15 @@ public static class MediaImport
                     var samples = seg.Samples;
                     long start = seg.Start;
                     vad.Pop();
-                    if (start + samples.Length <= consumed + rate / 5) continue;
+                    if (start + samples.Length - consumed < rate / 10) continue;
                     if (start < consumed)
                     {
                         samples = samples[(int)(consumed - start)..];
                         start = consumed;
                     }
-                    consumed = start + samples.Length;
                     var cut = samples.Length >= (MaxSpeechSeconds - 0.5f) * rate;
+                    QueueSpeech(samples, start, cut);
                     runStart = vad.IsSpeechDetected() ? consumed : -1;
-                    batch.Add(new PendingSpeech(samples, start, cut));
-                    if (batch.Count >= BatchSize) FlushBatch();
                 }
 
                 if (vad.IsSpeechDetected())
@@ -253,11 +260,8 @@ public static class MediaImport
                     if (fed - runStart >= (MaxSpeechSeconds + 1) * rate)
                     {
                         var samples = SliceHistory(history, runStart, fed);
-                        var start = runStart;
-                        consumed = fed;
+                        QueueSpeech(samples, runStart, true);
                         runStart = fed;
-                        batch.Add(new PendingSpeech(samples, start, Cut: true));
-                        if (batch.Count >= BatchSize) FlushBatch();
                     }
                 }
                 else
@@ -286,11 +290,11 @@ public static class MediaImport
                 var skip = (int)Math.Clamp(consumed - start, 0, samples.Length);
                 var end = (int)Math.Clamp(fed - start, 0, samples.Length);
                 if (end <= skip) continue;
-                batch.Add(new PendingSpeech(samples[skip..end], start + skip, Cut: false));
+                QueueSpeech(samples[skip..end], start + skip, false);
                 gotTail = true;
             }
             if (!gotTail && fallbackStart >= 0 && fed - fallbackStart >= rate / 10)
-                batch.Add(new PendingSpeech(SliceHistory(history, fallbackStart, fed), fallbackStart, Cut: false));
+                QueueSpeech(SliceHistory(history, fallbackStart, fed), fallbackStart, false);
 
             FlushBatch();
         }

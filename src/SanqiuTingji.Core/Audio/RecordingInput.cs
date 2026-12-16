@@ -9,6 +9,8 @@ internal sealed class RecordingInput(int capacity = 2000)
     private readonly object gate = new();
     private bool paused, closed, continuous;
     private long samples, pendingSamples, epoch, resumeAt;
+    private long droppedSamples;
+    public long DroppedSamples => Interlocked.Read(ref droppedSamples);
     public long Samples => Interlocked.Read(ref samples);
     public long PendingSamples { get { lock (gate) return pendingSamples; } }
     public bool IsCompleted { get { lock (gate) return closed && pending.Count == 0; } }
@@ -20,7 +22,12 @@ internal sealed class RecordingInput(int capacity = 2000)
         {
             var startedIn = epoch;
             while (!closed && !paused && epoch == startedIn && pending.Count >= capacity && canWait) Monitor.Wait(gate);
-            if (closed || paused || epoch != startedIn || pending.Count >= capacity) return;
+            if (closed || paused || epoch != startedIn) return;
+            if (pending.Count >= capacity)
+            {
+                Interlocked.Add(ref droppedSamples, chunk.Length);
+                return;
+            }
             // One device may have delivered its last packet earlier. Start both new stretches at
             // the same playback sample, not at increasingly different offsets after many breaks.
             var align = Math.Max(0, resumeAt - samples);
