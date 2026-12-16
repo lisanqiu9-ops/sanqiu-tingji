@@ -199,6 +199,7 @@ public sealed class NormalizedAudioSource : IAudioSource
     private readonly IAudioSource inner;
     private readonly SpeechLoudnessNormalizer normalizer;
     private readonly object gate = new();
+    private bool paused;
 
     public event Action<float[]>? Samples;
     public event Action<string>? Failed;
@@ -206,7 +207,9 @@ public sealed class NormalizedAudioSource : IAudioSource
 
     public NormalizedAudioSource(IAudioSource inner, int sampleRate = SpeechLoudnessNormalizer.DefaultSampleRate)
     {
-        this.inner = inner;
+        // Apply the hardware lifetime boundary here: ListenEngine sees the
+        // gain wrapper and cannot otherwise retire the underlying mic on pause.
+        this.inner = DeviceBoundary.Wrap(inner);
         normalizer = new SpeechLoudnessNormalizer(sampleRate);
         this.inner.Samples += OnSamples;
         this.inner.Failed += OnFailed;
@@ -215,7 +218,11 @@ public sealed class NormalizedAudioSource : IAudioSource
     private void OnSamples(float[] chunk)
     {
         float[] processed;
-        lock (gate) processed = normalizer.Process(chunk);
+        lock (gate)
+        {
+            if (paused) return;
+            processed = normalizer.Process(chunk);
+        }
         Samples?.Invoke(processed);
     }
 
@@ -223,17 +230,31 @@ public sealed class NormalizedAudioSource : IAudioSource
 
     public void Start()
     {
-        lock (gate) normalizer.Reset();
+        Reset();
         inner.Start();
     }
 
     public void Stop() => inner.Stop();
-    public void BeforePause() => inner.BeforePause();
+
+    public void BeforePause()
+    {
+        lock (gate) paused = true;
+        inner.BeforePause();
+    }
 
     public void AfterPause()
     {
-        lock (gate) normalizer.Reset();
+        Reset();
         inner.AfterPause();
+    }
+
+    private void Reset()
+    {
+        lock (gate)
+        {
+            normalizer.Reset();
+            paused = false;
+        }
     }
 
     public void Dispose()

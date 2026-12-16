@@ -17,6 +17,22 @@ public class BothEndsTests
     }
 
     [Fact]
+    public void AutomaticGainDoesNotForwardPacketsDuringPause()
+    {
+        var source = new Fake();
+        using var normalized = new NormalizedAudioSource(source);
+        int count = 0;
+        normalized.Samples += chunk => count += chunk.Length;
+        normalized.Start();
+        source.Send([.1f]);
+        normalized.BeforePause();
+        source.Send([.9f, .8f]);
+        normalized.AfterPause();
+        source.Send([.1f]);
+        Assert.Equal(2, count);
+    }
+
+    [Fact]
     public void LateCallbacksFromARetiredDeviceNeverReachTheResumedRecording()
     {
         var first = new Fake();

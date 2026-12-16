@@ -10,8 +10,9 @@ namespace SanqiuTingji.Audio;
 public sealed class Resampler(int inputRate, int outputRate = 16000)
 {
     private readonly double step = (double)inputRate / outputRate;
-    private double pos;
-    private float last;
+    // Numerator of the next input position, in units of 1/outputRate samples.
+    // Fractional ratios (44.1 -> 16 kHz) must not accumulate rounding across packets.
+    private long phase;
 
     public float[] Process(float[] mono)
     {
@@ -26,19 +27,18 @@ public sealed class Resampler(int inputRate, int outputRate = 16000)
             if (i >= width) acc -= mono[i - width];
             smooth[i] = acc / Math.Min(i + 1, width);
         }
-        var output = new List<float>((int)(mono.Length / step) + 2);
-        while (pos < mono.Length)
+        long end = (long)mono.Length * outputRate;
+        var output = new float[(end - phase + inputRate - 1) / inputRate];
+        for (int n = 0; n < output.Length; n++, phase += inputRate)
         {
-            var i = (int)pos;
-            var frac = (float)(pos - i);
+            var i = (int)(phase / outputRate);
+            var frac = (float)(phase % outputRate) / outputRate;
             var a = smooth[i];
             var b = i + 1 < smooth.Length ? smooth[i + 1] : smooth[^1];
-            output.Add(a + (b - a) * frac);
-            pos += step;
+            output[n] = a + (b - a) * frac;
         }
-        pos -= mono.Length;
-        if (smooth.Length > 0) last = smooth[^1];
-        return output.ToArray();
+        phase -= end;
+        return output;
     }
 
     /// Smart downmix for multi-channel (>2 ch) laptop microphone arrays (e.g. 4-ch Realtek arrays):
@@ -101,7 +101,10 @@ public sealed class Resampler(int inputRate, int outputRate = 16000)
         return mono;
     }
 
-    public static float[] ToMonoFloat(byte[] buffer, int bytes, WaveFormat format)
+    public static float[] ToMonoFloat(byte[] buffer, int bytes, WaveFormat format) =>
+        ToMonoFloat(buffer, bytes, format, null);
+
+    internal static float[] ToMonoFloat(byte[] buffer, int bytes, WaveFormat format, MicrophoneArrayMixer? mixer)
     {
         var channels = format.Channels;
         if (format.Encoding == WaveFormatEncoding.IeeeFloat || format is WaveFormatExtensible { SubFormat: var sf } && sf == NAudio.MediaFoundation.AudioSubtypes.MFAudioFormat_Float)
@@ -111,7 +114,7 @@ public sealed class Resampler(int inputRate, int outputRate = 16000)
             {
                 var interleaved = new float[frames * channels];
                 Buffer.BlockCopy(buffer, 0, interleaved, 0, frames * channels * 4);
-                return DownmixMultiChannel(interleaved, frames, channels);
+                return mixer?.Mix(interleaved, frames) ?? DownmixMultiChannel(interleaved, frames, channels);
             }
             var mono = new float[frames];
             for (var f = 0; f < frames; f++)
@@ -129,7 +132,7 @@ public sealed class Resampler(int inputRate, int outputRate = 16000)
             {
                 var interleaved = new float[frames * channels];
                 for (var i = 0; i < interleaved.Length; i++) interleaved[i] = (buffer[i] - 128) / 128f;
-                return DownmixMultiChannel(interleaved, frames, channels);
+                return mixer?.Mix(interleaved, frames) ?? DownmixMultiChannel(interleaved, frames, channels);
             }
             var mono = new float[frames];
             for (var f = 0; f < frames; f++)
@@ -147,7 +150,7 @@ public sealed class Resampler(int inputRate, int outputRate = 16000)
             {
                 var interleaved = new float[frames * channels];
                 for (var i = 0; i < interleaved.Length; i++) interleaved[i] = BitConverter.ToInt16(buffer, i * 2) / 32768f;
-                return DownmixMultiChannel(interleaved, frames, channels);
+                return mixer?.Mix(interleaved, frames) ?? DownmixMultiChannel(interleaved, frames, channels);
             }
             var mono = new float[frames];
             for (var f = 0; f < frames; f++)
@@ -170,7 +173,7 @@ public sealed class Resampler(int inputRate, int outputRate = 16000)
                     int sample = buffer[offset] | (buffer[offset + 1] << 8) | ((sbyte)buffer[offset + 2] << 16);
                     interleaved[i] = sample / 8388608f;
                 }
-                return DownmixMultiChannel(interleaved, frames, channels);
+                return mixer?.Mix(interleaved, frames) ?? DownmixMultiChannel(interleaved, frames, channels);
             }
             var mono = new float[frames];
             for (var f = 0; f < frames; f++)
@@ -193,7 +196,7 @@ public sealed class Resampler(int inputRate, int outputRate = 16000)
             {
                 var interleaved = new float[frames * channels];
                 for (var i = 0; i < interleaved.Length; i++) interleaved[i] = BitConverter.ToInt32(buffer, i * 4) / 2147483648f;
-                return DownmixMultiChannel(interleaved, frames, channels);
+                return mixer?.Mix(interleaved, frames) ?? DownmixMultiChannel(interleaved, frames, channels);
             }
             var mono = new float[frames];
             for (var f = 0; f < frames; f++)
@@ -230,7 +233,6 @@ public sealed class LoopbackSource : IAudioSource
     public event Action<float[]>? Samples;
     public event Action<string>? Failed;
     private WasapiLoopbackCapture? capture;
-    private Resampler? resampler;
     private volatile bool running;
     private readonly object deviceGate = new();
 
@@ -245,7 +247,7 @@ public sealed class LoopbackSource : IAudioSource
         {
             capture = new WasapiLoopbackCapture();
             var format = capture.WaveFormat;
-            resampler = new Resampler(format.SampleRate);
+            var resampler = new Resampler(format.SampleRate);
             Log.Debug($"loopback: {format.SampleRate} Hz {format.Channels} ch {format.Encoding} on {new MMDeviceEnumerator().GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia).FriendlyName}");
             capture.DataAvailable += (_, e) =>
             {
@@ -330,11 +332,13 @@ public sealed class MicSource : IAudioSource
             capture = new WasapiCapture(device, true, 20);
             var format = capture.WaveFormat;
             var resampler = new Resampler(format.SampleRate);
+            var mixer = format.Channels is >= 3 and <= 8
+                ? new MicrophoneArrayMixer(format.SampleRate, format.Channels) : null;
             Log.Debug($"mic: {format.SampleRate} Hz {format.Channels} ch on {device.FriendlyName}");
             capture.DataAvailable += (_, e) =>
             {
                 if (e.BytesRecorded == 0) return;
-                Samples?.Invoke(resampler.Process(Resampler.ToMonoFloat(e.Buffer, e.BytesRecorded, format)));
+                Samples?.Invoke(resampler.Process(Resampler.ToMonoFloat(e.Buffer, e.BytesRecorded, format, mixer)));
             };
             var opened = capture;
             capture.RecordingStopped += (_, e) =>
