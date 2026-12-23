@@ -137,7 +137,7 @@ public sealed class ListenEngine : IDisposable
         public readonly IAudioSource Source = DeviceBoundary.Wrap(source);
         public readonly RecordingInput Queue = new();
         public bool NewStretch;
-        public int Rejected, Echoes, TooShort, Restored;
+        public int Rejected, Echoes, TooShort, Restored, Recovered;
         /// The last 30 s heard, as a ring; the microphone channel reads the PC's to tell its echo.
         public readonly float[] History = new float[HistorySeconds * Recognizer.SampleRate];
         public long Fed;
@@ -352,12 +352,60 @@ public sealed class ListenEngine : IDisposable
         Recognized? lastHeard = null;
         long lastFrom = 0;
         long rejectedStretch = -1;
+        long checkedTo = 0, nextCheck = 3 * rate;
+
+        bool YieldToLiveSpeech() => token.IsCancellationRequested || (!offline &&
+            (c.Queue.PendingSamples >= PartialBacklogLimitSamples ||
+             channels[0].Queue.PendingSamples >= PartialBacklogLimitSamples));
+
+        void CheckGap(long until, bool flush)
+        {
+            if (c.Index != 1 || !MeetingOriginalsOnly || recognizer.Language != "zh") return;
+            checkedTo = Math.Max(checkedTo, Math.Max(consumed, fed - history.Length));
+            if (until - checkedTo < rate) return;
+            while (checkedTo < until && !YieldToLiveSpeech())
+            {
+                // Do not revisit audio after the corresponding PC echo history has expired.
+                var gap = QuietSpeech.Find(history, ref checkedTo, until, flush);
+                if (gap is not { } part) break;
+                if (Interlocked.Read(ref channels[0].Fed) - part.Start > history.Length) continue;
+                var candidate = Slice(history, part.Start, part.End);
+                Recognized first;
+                try
+                {
+                    first = recognizer.Recognize(candidate);
+                    if (!QuietSpeech.Plausible(first, candidate.Length)) continue;
+                    if (YieldToLiveSpeech()) break;
+                    var check = recognizer.Recognize(candidate[(rate / 10)..^(rate / 10)]);
+                    if (!QuietSpeech.Agrees(first, check))
+                    {
+                        // A different onset can move a syllable onto the trim boundary.
+                        // Retry only longer gaps when the live channels have spare capacity.
+                        if (candidate.Length < 3 * rate || YieldToLiveSpeech()) continue;
+                        const int trim = Recognizer.SampleRate * 140 / 1000;
+                        var retry = recognizer.Recognize(candidate[trim..^trim]);
+                        if (!QuietSpeech.Agrees(first, retry)) continue;
+                    }
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    // A failed optional decode must not cost the next ordinary VAD segment.
+                    Log.Debug($"listen: quiet speech check skipped ({e.GetType().Name})");
+                    break;
+                }
+                if (YieldToLiveSpeech() || Interlocked.Read(ref channels[0].Fed) - part.Start > history.Length)
+                    break;
+                consumed = part.End;
+                if (Finish(c, candidate, part.Start, false, first)) c.Recovered++;
+            }
+        }
 
         bool Commit(float[] samples, long start, bool cut)
         {
             var end = start + samples.Length;
             var restored = SpeechOnset.Restore(history, fed, consumed, ref start, samples);
             if (restored.Length > samples.Length) c.Restored++;
+            CheckGap(start, flush: true);
             // Never re-admit audio already evaluated, even when filtered as echo or non-speech.
             consumed = end;
             return Finish(c, restored, start, cut);
@@ -385,6 +433,7 @@ public sealed class ListenEngine : IDisposable
             // Decode only uncommitted captured audio, with the same language and echo checks.
             if (!gotTail && fallbackStart >= 0 && fed - fallbackStart >= rate / 10)
                 Commit(Slice(history, fallbackStart, fed), fallbackStart, false);
+            CheckGap(fed, flush: true);
         }
 
         try
@@ -398,7 +447,8 @@ public sealed class ListenEngine : IDisposable
                     var next = new VoiceActivityDetector(config, 60);
                     vad.Dispose();
                     vad = next;
-                    epochStart = consumed = fed;
+                    epochStart = consumed = checkedTo = fed;
+                    nextCheck = fed + 3 * rate;
                     runStart = speechStart = keptTo = rejectedStretch = -1;
                     kept = lastPartialText = "";
                     lastHeard = null;
@@ -459,7 +509,16 @@ public sealed class ListenEngine : IDisposable
                         lastHeard = null;
                     }
                 }
-                else runStart = -1;
+                else
+                {
+                    runStart = -1;
+                    if (c.Index == 1 && fed >= nextCheck)
+                    {
+                        nextCheck = fed + 3 * rate;
+                        // Keep the onset lookback available for speech that has not triggered VAD yet.
+                        CheckGap(fed - 2 * rate, flush: false);
+                    }
+                }
 
                 if (!offline && vad.IsSpeechDetected())
                 {
@@ -557,7 +616,7 @@ public sealed class ListenEngine : IDisposable
         {
             vad.Dispose();
             Log.Debug($"listen: channel {c.Index} droppedSamples={c.Queue.DroppedSamples}, " +
-                      $"extended={c.Restored}, tooShort={c.TooShort}, rejected={c.Rejected}, echoes={c.Echoes}");
+                      $"extended={c.Restored}, tooShort={c.TooShort}, rejected={c.Rejected}, echoes={c.Echoes}, recovered={c.Recovered}");
         }
     }
 
@@ -601,11 +660,11 @@ public sealed class ListenEngine : IDisposable
 
     /// Recognizes a stretch of speech, cut where the speaker changes, and hands on each part with
     /// words in it. True when anything was said.
-    private bool Finish(Channel c, float[] samples, long start, bool cut)
+    private bool Finish(Channel c, float[] samples, long start, bool cut, Recognized? confirmed = null)
     {
         var rate = Recognizer.SampleRate;
         var watch = Stopwatch.StartNew();
-        var whole = RecognizeWithLeadingPad(samples);
+        var whole = confirmed ?? RecognizeWithLeadingPad(samples);
         if (MeetingOriginalsOnly && !MeetingTranscript.Allows(whole))
         {
             c.Rejected++;
@@ -641,6 +700,8 @@ public sealed class ListenEngine : IDisposable
         {
             var piece = points.Count == 0 ? samples : samples[edges[k]..edges[k + 1]];
             var reused = aligned == null ? whole : aligned[k];
+            // Never replace doubly verified words in a quiet gap with an unchecked fragment.
+            if (confirmed != null && reused == null) continue;
             var r = reused ?? RecognizeWithLeadingPad(piece);
             var text = DisplayText(r.Text);
             var last = k + 2 == edges.Count;
