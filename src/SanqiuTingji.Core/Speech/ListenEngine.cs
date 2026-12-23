@@ -137,7 +137,7 @@ public sealed class ListenEngine : IDisposable
         public readonly IAudioSource Source = DeviceBoundary.Wrap(source);
         public readonly RecordingInput Queue = new();
         public bool NewStretch;
-        public int Rejected, Echoes, TooShort, Restored, Recovered;
+        public int Rejected, Echoes, TooShort, Restored, Recovered, MovedCuts;
         /// The last 30 s heard, as a ring; the microphone channel reads the PC's to tell its echo.
         public readonly float[] History = new float[HistorySeconds * Recognizer.SampleRate];
         public long Fed;
@@ -499,9 +499,13 @@ public sealed class ListenEngine : IDisposable
                     if (runStart < 0) runStart = Math.Max(consumed, fed - (long)(0.6 * rate));
                     if (fed - runStart >= (MaxSpeech + 1) * rate)
                     {
-                        Commit(Slice(history, runStart, fed), runStart, true);
-                        runStart = fed;
-                        speechStart = fed;
+                        // Keep any audio after the pause in the ring for the next decode.
+                        // The VAD remains on its original clock; consumed fences out the prefix.
+                        var end = MeetingOriginalsOnly && recognizer.Language == "zh"
+                            ? SpeechBoundary.AtPause(history, fed) : fed;
+                        if (end != fed) c.MovedCuts++;
+                        Commit(Slice(history, runStart, end), runStart, true);
+                        runStart = speechStart = end;
                         lastPartialText = "";
                         lastPartialCost = TimeSpan.Zero;
                         keptTo = -1;
@@ -616,7 +620,7 @@ public sealed class ListenEngine : IDisposable
         {
             vad.Dispose();
             Log.Debug($"listen: channel {c.Index} droppedSamples={c.Queue.DroppedSamples}, " +
-                      $"extended={c.Restored}, tooShort={c.TooShort}, rejected={c.Rejected}, echoes={c.Echoes}, recovered={c.Recovered}");
+                      $"extended={c.Restored}, tooShort={c.TooShort}, rejected={c.Rejected}, echoes={c.Echoes}, recovered={c.Recovered}, movedCuts={c.MovedCuts}");
         }
     }
 
